@@ -1,7 +1,11 @@
 import { createRoot } from "react-dom/client";
 
 import App from "./App";
+import "@fontsource-variable/inter";
+import "@fontsource-variable/space-grotesk";
+import "@fontsource-variable/jetbrains-mono";
 import "./styles.css";
+import "./polish.css";
 
 const host = document.getElementById("root");
 if (host === null) throw new Error("index.html is missing #root");

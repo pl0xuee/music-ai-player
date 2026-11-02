@@ -26,6 +26,8 @@ export function NowPlaying({ track, deck, duration, onRate }: Props) {
 
   return (
     <section className="now" aria-label="Now playing">
+      <Cover track={track} />
+      <div className="now-body">
       <div className="now-eyebrow">
         <span>Now playing</span>
         {/* The deck letter is the key to the colour the whole interface is
@@ -109,8 +111,46 @@ export function NowPlaying({ track, deck, duration, onRate }: Props) {
           </div>
         </div>
       )}
+      </div>
     </section>
   );
+}
+
+/**
+ * Artwork for a track that has none: a small field of light whose hues come
+ * from the title, so each track keeps the same face every time it plays and
+ * neighbours in the list are told apart at a glance.
+ */
+function Cover({ track }: { track: Track | null }) {
+  const seed = hash(track?.title ?? "");
+  const h1 = seed % 360;
+  const h2 = (h1 + 50 + ((seed >> 9) % 90)) % 360;
+  const style = {
+    "--h1": h1,
+    "--h2": h2,
+    "--ax": `${20 + ((seed >> 3) % 60)}%`,
+    "--ay": `${15 + ((seed >> 5) % 50)}%`,
+  } as React.CSSProperties;
+  return (
+    <div className={track === null ? "cover is-idle" : "cover"} style={style} aria-hidden="true">
+      <span className="cover-glyph">{track === null ? "♪" : initials(track.title)}</span>
+    </div>
+  );
+}
+
+function hash(text: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
+function initials(title: string): string {
+  const words = title.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w));
+  return words
+    .slice(0, 2)
+    .map((w) => Array.from(w.replace(/^[^\p{L}\p{N}]+/u, ""))[0] ?? "")
+    .join("")
+    .toUpperCase();
 }
 
 function Cell({ label, value, accent }: { label: string; value: string; accent?: boolean }) {
