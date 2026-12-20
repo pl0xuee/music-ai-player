@@ -37,10 +37,13 @@ export function hms(seconds: number | null | undefined): string {
   return `${s}s`;
 }
 
-/** `A minor` -> `A MIN`, so the readout stays a fixed width. */
+/** `A:minor` or `A minor` -> `A min`; short enough for a table column. */
 export function key(keyScale: string): string {
   return keyScale
+    .replace(/[:_]/g, " ")
     .replace(/minor/i, "min")
     .replace(/major/i, "maj")
-    .toUpperCase();
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[a-g]/, (note) => note.toUpperCase());
 }

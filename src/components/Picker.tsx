@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+
+import { opensUpward } from "./popover";
 
 export interface PickerOption {
   value: string;
@@ -31,11 +33,18 @@ interface Props {
  *
  * Keyboard behaviour is the part worth keeping honest, since replacing a native
  * control means replacing what it already did: arrows move, Enter and Space
- * choose, Escape closes without changing anything, Home and End jump.
+ * choose, Escape closes without changing anything, Home and End jump, and Tab
+ * closes the list on its way to the next control. Focus stays on the trigger
+ * throughout, so the highlighted row is announced through
+ * `aria-activedescendant` rather than by moving focus into the list.
  */
 export function Picker({ value, options, onChange, label, title, className, disabled }: Props) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
+  const [upward, setUpward] = useState(false);
+  const baseId = useId();
+  const listId = `${baseId}-list`;
+  const optionId = (index: number): string => `${baseId}-opt-${index}`;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
@@ -65,6 +74,16 @@ export function Picker({ value, options, onChange, label, title, className, disa
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+
+  // Measured on every open and before the list is painted, so a list that
+  // would run off the bottom of its drawer opens upward instead. Only heights
+  // and the trigger's position go in, so which way it opened last time does
+  // not affect the answer.
+  useLayoutEffect(() => {
+    if (open && rootRef.current !== null && listRef.current !== null) {
+      setUpward(opensUpward(rootRef.current, listRef.current));
+    }
   }, [open]);
 
   // Keep the highlighted row in view when the list is longer than its box.
@@ -109,20 +128,36 @@ export function Picker({ value, options, onChange, label, title, className, disa
         event.preventDefault();
         choose(active);
         break;
+      case "Tab":
+        // Not prevented: focus moves on as usual, and the list must not stay
+        // floating over whatever the user has moved on to.
+        close();
+        break;
       default:
         break;
     }
   };
 
   return (
-    <div className="picker" ref={rootRef}>
+    <div
+      className="picker"
+      ref={rootRef}
+      onBlur={(event) => {
+        // Focus leaving the picker altogether — a click elsewhere that lands
+        // on something focusable, or a script moving focus — closes the list.
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) close();
+      }}
+    >
       <button
         type="button"
+        role="combobox"
         className={className === undefined ? "picker-btn" : `picker-btn ${className}`}
         onClick={() => !disabled && setOpen(!open)}
         onKeyDown={onKeyDown}
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        aria-activedescendant={open ? optionId(active) : undefined}
         aria-label={label}
         title={title}
         disabled={disabled}
@@ -135,7 +170,16 @@ export function Picker({ value, options, onChange, label, title, className, disa
       </button>
 
       {open && (
-        <div className="picker-list" role="listbox" aria-label={label} ref={listRef}>
+        <div
+          className={upward ? "picker-list is-up" : "picker-list"}
+          id={listId}
+          role="listbox"
+          aria-label={label}
+          ref={listRef}
+          // Keeps focus on the trigger when the list's own scrollbar is
+          // grabbed, which would otherwise blur it and close the list.
+          onMouseDown={(event) => event.preventDefault()}
+        >
           {options.map((option, index) => {
             const classes = ["picker-opt"];
             if (index === selectedIndex) classes.push("is-selected");
@@ -143,6 +187,7 @@ export function Picker({ value, options, onChange, label, title, className, disa
             return (
               <div
                 key={option.value}
+                id={optionId(index)}
                 role="option"
                 aria-selected={index === selectedIndex}
                 className={classes.join(" ")}

@@ -36,7 +36,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use crate::library::{
-    append_to_playlist, find_by_video_id, imported_video_ids, insert_imported, ImportedTrack,
+    append_to_playlist, find_by_video_id, find_live_by_video_id, imported_video_ids,
+    held_song, insert_imported, playlist_exists, repoint_imported, song_key, song_keys, ImportedTrack,
     Library,
 };
 use crate::proc::signals as proc;
@@ -54,6 +55,7 @@ pub const YTDLP_ENV: &str = "MUSIC_AI_YTDLP";
 /// guessing. Chosen not to collide with anything it emits itself.
 const META_TAG: &str = "MAIP-META ";
 const FILE_TAG: &str = "MAIP-FILE ";
+const ENTRY_TAG: &str = "MAIP-ENTRY ";
 
 /// Scratch directory for part-files and pre-transcode intermediates. Keeping it
 /// out of `tracks/` is what guarantees a cancelled download cannot leave a
@@ -359,15 +361,17 @@ impl Tools {
 
         let blocker = if ytdlp.is_none() {
             Some(
-                "yt-dlp is not installed. Install it (`sudo pacman -S yt-dlp`, or \
-                 `pipx install yt-dlp`) and reopen this panel — nothing else needs \
-                 to change."
+                "yt-dlp is not installed. Install it with your package manager \
+                 (`apt install yt-dlp`, `dnf install yt-dlp`, `pacman -S yt-dlp`) \
+                 or with `pipx install yt-dlp`, then reopen this panel — nothing \
+                 else needs to change."
                     .to_string(),
             )
         } else if ffmpeg.is_none() {
             Some(
-                "ffmpeg is not installed. yt-dlp needs it to extract audio \
-                 (`sudo pacman -S ffmpeg`)."
+                "ffmpeg is not installed. yt-dlp needs it to extract audio; \
+                 install it with your package manager (`apt install ffmpeg`, \
+                 `dnf install ffmpeg`, `pacman -S ffmpeg`)."
                     .to_string(),
             )
         } else {
@@ -545,6 +549,10 @@ pub struct ImportLine {
     pub accepted: bool,
     pub reason: String,
     pub job_id: Option<u64>,
+    /// Not queued because the song is already held or already on its way.
+    /// Distinct from a rejection, which is a line that needs fixing: the
+    /// import box keeps rejections for editing and clears duplicates.
+    pub duplicate: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -770,8 +778,36 @@ impl Downloads {
         whole_playlist: bool,
         destination: Option<String>,
     ) -> Result<ImportReport, String> {
+        let destination = resolve_destination(destination)?;
         let conn = self.lib.connect()?;
+        // Checked once, before anything is queued: a playlist deleted from the
+        // sidebar while the panel still had it selected would otherwise fail
+        // every line on its own, or — worse — fail part way through a paste
+        // after the lines before it were already queued.
+        if let Some(pl) = playlist_id {
+            if !playlist_exists(&conn, pl)? {
+                return Err("that playlist no longer exists — choose another one".into());
+            }
+        }
         let mut report = ImportReport::default();
+
+        // Single videos already waiting or downloading, plus those earlier in
+        // this same paste. Without this a link pasted twice is "queued" twice
+        // and the second job spins up yt-dlp only to be told by the archive
+        // that the first one got there. Playlists are not counted: what they
+        // expand to is not known until yt-dlp lists them. Nor is a job bound
+        // for a different playlist — this paste still has to land in its own,
+        // which the archive skip does once the first download has finished.
+        let mut in_flight: std::collections::HashSet<String> = {
+            let guard = self.lock();
+            guard
+                .jobs
+                .iter()
+                .filter(|j| !j.phase.settled() && !j.whole_playlist && j.playlist_id == playlist_id)
+                .filter_map(|j| parse_target(&j.url).ok())
+                .filter_map(|t| t.video_id().map(str::to_string))
+                .collect()
+        };
 
         for input in candidates(text) {
             let target = match parse_target(&input) {
@@ -783,6 +819,7 @@ impl Downloads {
                         accepted: false,
                         reason,
                         job_id: None,
+                        duplicate: false,
                     });
                     continue;
                 }
@@ -795,11 +832,26 @@ impl Downloads {
             let expands = target.needs_playlist(whole_playlist);
             if !expands {
                 if let Some(id) = target.video_id() {
-                    if let Some(existing) = find_by_video_id(&conn, id)? {
+                    // Only a row whose file is still there counts: one deleted
+                    // by hand is re-fetched, and `record` repoints its row.
+                    if let Some(existing) = find_live_by_video_id(&conn, id)? {
                         let mut reason = "already in the library".to_string();
                         if let Some(pl) = playlist_id {
-                            if append_to_playlist(&conn, pl, existing)? {
-                                reason = "already in the library — added to the playlist".into();
+                            // Reported on the line rather than with `?`: the
+                            // lines before this one are already queued, and an
+                            // error here would lose the report on them and
+                            // leave the text in the box to be pasted again.
+                            match append_to_playlist(&conn, pl, existing) {
+                                Ok(true) => {
+                                    reason =
+                                        "already in the library — added to the playlist".into()
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    reason = format!(
+                                        "already in the library — could not add it to the playlist: {e}"
+                                    )
+                                }
                             }
                         }
                         report.duplicates += 1;
@@ -808,6 +860,18 @@ impl Downloads {
                             accepted: false,
                             reason,
                             job_id: None,
+                            duplicate: true,
+                        });
+                        continue;
+                    }
+                    if !in_flight.insert(id.to_string()) {
+                        report.duplicates += 1;
+                        report.lines.push(ImportLine {
+                            input,
+                            accepted: false,
+                            reason: "already queued".into(),
+                            job_id: None,
+                            duplicate: true,
                         });
                         continue;
                     }
@@ -860,6 +924,7 @@ impl Downloads {
                     "queued".into()
                 },
                 job_id: Some(job_id),
+                duplicate: false,
             });
         }
 
@@ -1090,6 +1155,62 @@ impl Downloads {
         self.publish(app);
     }
 
+    /// Every entry `url` would download, by ID and title, without downloading.
+    ///
+    /// Best effort: a listing that fails or is cancelled returns what it saw,
+    /// and the download proper reports whatever went wrong in its own words.
+    /// Registered in the same slot as a download so a cancel reaches it.
+    fn list_entries(&self, job_id: u64, ytdlp: &str, url: &str, whole_playlist: bool) -> Vec<Meta> {
+        let mut cmd = crate::proc::external(ytdlp);
+        cmd.args([
+            "--flat-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--no-colors",
+            "--socket-timeout",
+            "30",
+        ]);
+        if whole_playlist {
+            cmd.args(["--yes-playlist", "-I", &format!(":{PLAYLIST_CAP}")]);
+        } else {
+            cmd.arg("--no-playlist");
+        }
+        cmd.arg("--print")
+            .arg(format!("{ENTRY_TAG}%(.{{id,title,uploader,channel,duration}})j"));
+        cmd.arg("--").arg(url);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let Ok(mut child) = self.spawner.spawn(cmd) else {
+            return Vec::new();
+        };
+        let pgid = proc::group_of(&child);
+        let stdout = child.stdout.take();
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Proc { child, pgid });
+        *self.active_job.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active { job_id, pgid });
+        if self.is_cancelled(job_id) {
+            terminate_group(&self.active, Some(pgid), proc::SIGINT, Duration::from_secs(5));
+        }
+
+        let mut entries = Vec::new();
+        if let Some(stdout) = stdout {
+            pump(stdout, |raw| {
+                let line = strip_ansi(&raw);
+                if let Some(json) = line.trim().strip_prefix(ENTRY_TAG) {
+                    if let Ok(meta) = serde_json::from_str::<Meta>(json) {
+                        entries.push(meta);
+                    }
+                }
+            });
+        }
+        let _ = wait_for_exit(&self.active);
+        entries
+    }
+
     fn spawn_and_pump<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -1138,9 +1259,54 @@ impl Downloads {
         // as a file, so the library stays the single source of truth. It is what
         // makes expanding a playlist skip the entries already held.
         let archive = incoming.join("archive.txt");
+        //
+        // The video ID only catches the *same upload*. The same song re-uploaded
+        // by a lyric channel, a Topic channel, or already scanned in from a
+        // folder has a different ID, so a quick listing pass reads each entry's
+        // title and length first and adds the ones whose song is already held
+        // (see `song_key` and `same_length`) to the archive too. yt-dlp then
+        // skips them exactly as it skips a known ID, and they are counted as
+        // "already held" by the same line parser.
+        //
+        // Only songs the *library* holds are pre-skipped. A playlist that lists
+        // one song twice is left to download both: the first copy may turn out
+        // to be blocked or private, and skipping the second on a guess would
+        // leave the song with no copy at all.
+        //
+        // An entry skipped for its song has no row under its own ID, so the
+        // row that holds the song is remembered here: an import aimed at a
+        // playlist still puts the held copy in it, as the single-video
+        // pre-check in `enqueue` does.
+        let mut held_as: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         {
             let conn = self.lib.connect()?;
-            let ids = imported_video_ids(&conn)?;
+            let mut ids: std::collections::HashSet<String> =
+                imported_video_ids(&conn)?.into_iter().collect();
+            let held = song_keys(&conn)?;
+            self.with_job(job_id, |job| job.detail = "checking what is already held…".into());
+            self.publish(app);
+            for entry in self.list_entries(job_id, ytdlp, url, whole_playlist) {
+                if ids.contains(&entry.id) {
+                    // Known ID — but a file deleted by hand is fetched again,
+                    // and `record` points the old row at it.
+                    if find_live_by_video_id(&conn, &entry.id)?.is_none() {
+                        ids.remove(&entry.id);
+                    }
+                    continue;
+                }
+                let Some(key) = song_key(&entry.title(), entry.uploader().as_deref()) else {
+                    continue;
+                };
+                if let Some(track_id) = held.get(&key).and_then(|c| held_song(c, entry.duration)) {
+                    held_as.insert(entry.id.clone(), track_id);
+                    ids.insert(entry.id.clone());
+                }
+            }
+            drop(conn);
+            if self.is_cancelled(job_id) {
+                self.settle(app, job_id, JobPhase::Cancelled, "cancelled".into());
+                return Ok(());
+            }
             let body: String = ids.iter().map(|id| format!("youtube {id}\n")).collect();
             std::fs::write(&archive, body)
                 .map_err(|e| format!("cannot write {}: {e}", archive.display()))?;
@@ -1317,27 +1483,60 @@ impl Downloads {
                     // old name would be pointing at nothing the moment the
                     // rename went through.
                     let landed = rename_to_title(Path::new(path.trim()), &meta.title());
+                    // Stored canonical, the form the folder scanner stores
+                    // (`local::walk`): through a symlinked destination the two
+                    // spellings differ, and scanning that folder later would
+                    // adopt every download a second time.
+                    let landed = std::fs::canonicalize(&landed).unwrap_or(landed);
                     match self.commit(&meta, &landed, playlist_id) {
-                        Ok(track_id) => self.with_job(job_id, |job| {
+                        Ok(done) => self.with_job(job_id, |job| {
                             job.added += 1;
                             job.percent = 100.0;
-                            job.track_ids.push(track_id);
+                            job.track_ids.push(done.track_id);
                             job.detail = format!("added \"{}\"", meta.title());
+                            if done.playlist_gone {
+                                job.detail.push_str(
+                                    " — the playlist no longer exists; kept in the library",
+                                );
+                            }
                         }),
-                        Err(message) => self.with_job(job_id, |job| {
-                            job.failed += 1;
-                            job.detail = message.clone();
-                        }),
+                        Err(message) => {
+                            // Into the same list as yt-dlp's own errors, because
+                            // `settle` below overwrites `detail`: a single video
+                            // whose row could not be written would otherwise end
+                            // as "exited with status 0", which says nothing.
+                            errors
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(message.clone());
+                            self.with_job(job_id, |job| {
+                                job.failed += 1;
+                                job.detail = message;
+                            });
+                        }
                     }
                     self.publish(app);
                     return;
                 }
 
-                if parse_archived(trimmed).is_some() {
+                if let Some(video_id) = parse_archived(trimmed) {
                     pending = None;
+                    // Best effort: the entry *is* held, so failing to file it
+                    // in the playlist is worth saying but not worth counting
+                    // the entry as failed.
+                    let detail = match playlist_id {
+                        None => "already in the library".to_string(),
+                        Some(pl) => match self.add_held(pl, &video_id, held_as.get(&video_id).copied()) {
+                            Ok(true) => "already in the library — added to the playlist".into(),
+                            Ok(false) => "already in the library".into(),
+                            Err(e) => {
+                                format!("already in the library — could not add it to the playlist: {e}")
+                            }
+                        },
+                    };
                     self.with_job(job_id, |job| {
                         job.skipped += 1;
-                        job.detail = "already in the library".into();
+                        job.detail = detail;
                     });
                     self.publish(app);
                     return;
@@ -1371,9 +1570,19 @@ impl Downloads {
 
         // An entry that errored mid-playlist never produced a FILE line, so the
         // in-flight metadata is still sitting there; count it as failed.
-        if pending.is_some() {
-            self.with_job(job_id, |job| job.failed += 1);
-        }
+        //
+        // An entry that failed during extraction — private, removed, blocked in
+        // this country, the commonest case of all — never printed META either,
+        // and is visible only as an `ERROR:` line. Without this a playlist with
+        // four private entries ends "added 16" and reads as complete. `max`,
+        // not a sum: an entry that did print META and then errored is in both.
+        let unseen = errors.len() as u32;
+        self.with_job(job_id, |job| {
+            if pending.is_some() {
+                job.failed += 1;
+            }
+            job.failed = job.failed.max(unseen);
+        });
 
         let snapshot = {
             let guard = self.lock();
@@ -1410,10 +1619,26 @@ impl Downloads {
             // Surface yt-dlp's own words — "Video unavailable", "Private
             // video", "Video is not available in your country" — rather than an
             // exit code the user cannot act on.
-            let reason = errors.first().cloned().unwrap_or_else(|| match code {
+            //
+            // A clean exit with nothing counted at all is a playlist with no
+            // entries, or none that yt-dlp could even list — not a failure
+            // code anyone can look up.
+            let mut reason = errors.first().cloned().unwrap_or_else(|| match code {
+                Some(0) if skipped == 0 && failed == 0 => if whole_playlist {
+                    "nothing to download (the playlist is empty or every entry is unavailable)"
+                } else {
+                    "nothing to download at that link"
+                }
+                .into(),
                 Some(c) => format!("yt-dlp exited with status {c}"),
                 None => "yt-dlp was terminated".into(),
             });
+            if failed > 1 {
+                reason.push_str(&format!(" ({failed} unavailable)"));
+            }
+            if skipped > 0 {
+                reason.push_str(&format!(" — {skipped} already held"));
+            }
             self.settle(app, job_id, JobPhase::Failed, reason);
         }
 
@@ -1427,12 +1652,13 @@ impl Downloads {
     /// bytes are demonstrably on disk.
     ///
     /// File and row are all-or-nothing in both directions. If the row cannot be
-    /// written — the database is locked by a generation run, or the playlist the
-    /// import was aimed at has since been deleted — the mp3 goes with it: it
-    /// sits in `tracks/`, which `clear_dir` never sweeps (only `.incoming` is
-    /// scratch), so nothing would ever collect it, and `--force-overwrites`
-    /// means a later re-import would not even notice it was there.
-    fn commit(&self, meta: &Meta, file: &Path, playlist_id: Option<i64>) -> Result<i64, String> {
+    /// written — the database is locked by a generation run, say — the mp3 goes
+    /// with it: it sits in `tracks/`, which `clear_dir` never sweeps (only
+    /// `.incoming` is scratch), so nothing would ever collect it, and
+    /// `--force-overwrites` means a later re-import would not even notice it
+    /// was there. A target playlist that has since been deleted is *not* such a
+    /// failure; see [`Self::record`].
+    fn commit(&self, meta: &Meta, file: &Path, playlist_id: Option<i64>) -> Result<Committed, String> {
         let size = std::fs::metadata(file)
             .map_err(|e| format!("\"{}\" did not land on disk: {e}", meta.title()))?
             .len();
@@ -1442,7 +1668,7 @@ impl Downloads {
         }
 
         match self.record(meta, file, playlist_id) {
-            Ok(track_id) => Ok(track_id),
+            Ok(done) => Ok(done),
             Err(message) => {
                 let _ = std::fs::remove_file(file);
                 Err(message)
@@ -1457,7 +1683,14 @@ impl Downloads {
     /// written would otherwise leave a `ready` row pointing at an mp3 the caller
     /// is about to remove — the exact "row the player can never load" this
     /// module exists to prevent, arrived at from the other side.
-    fn record(&self, meta: &Meta, file: &Path, playlist_id: Option<i64>) -> Result<i64, String> {
+    ///
+    /// Playlist membership is the one part allowed to fall away. The playlist
+    /// may have been deleted from the sidebar while the import was queued, and
+    /// the foreign key would then fail the insert, roll back the track row and
+    /// delete a download the user still wants — for every remaining entry of a
+    /// 100-entry playlist. The track is kept and the caller says why it is not
+    /// in the playlist.
+    fn record(&self, meta: &Meta, file: &Path, playlist_id: Option<i64>) -> Result<Committed, String> {
         let duration = probe_duration(file).or(meta.duration);
         let mut conn = self.lib.connect()?;
         // Immediate, because the lookup below reads before anything is
@@ -1470,14 +1703,32 @@ impl Downloads {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
 
+        // Asked inside the transaction, so the answer holds until it commits.
+        let (playlist_id, playlist_gone) = match playlist_id {
+            Some(pl) if !playlist_exists(&tx, pl)? => (None, true),
+            other => (other, false),
+        };
+        let path = file.display().to_string();
+
         // Belt to the archive's braces: if the row somehow already exists, add
         // it to the playlist rather than creating a second row for one file.
+        //
+        // Not "somehow" when its file was deleted by hand: the archive and the
+        // pre-check both leave such a row out so that it is fetched again, and
+        // this is where it is pointed at the new file — same id, so its play
+        // count and playlist entries come back with it.
         if let Some(existing) = find_by_video_id(&tx, &meta.id)? {
+            if find_live_by_video_id(&tx, &meta.id)?.is_none() {
+                repoint_imported(&tx, existing, &path, duration)?;
+            }
             if let Some(pl) = playlist_id {
                 append_to_playlist(&tx, pl, existing)?;
             }
             tx.commit().map_err(|e| e.to_string())?;
-            return Ok(existing);
+            return Ok(Committed {
+                track_id: existing,
+                playlist_gone,
+            });
         }
 
         let track_id = insert_imported(
@@ -1488,14 +1739,46 @@ impl Downloads {
                 uploader: meta.uploader(),
                 url: meta.url(),
                 duration,
-                path: file.display().to_string(),
+                path,
             },
         )?;
         if let Some(pl) = playlist_id {
             append_to_playlist(&tx, pl, track_id)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(track_id)
+        Ok(Committed {
+            track_id,
+            playlist_gone,
+        })
+    }
+
+    /// File an entry the archive skipped — because it, or its song, is already
+    /// held — into the playlist the import is aimed at.
+    ///
+    /// `by_song` is the row the listing pass matched on title; without one the
+    /// entry's own video ID is looked up. Neither may find anything: the second
+    /// copy of a song a playlist lists twice is skipped against the first,
+    /// which `record` has already filed. Returns whether a row was added.
+    fn add_held(&self, playlist_id: i64, video_id: &str, by_song: Option<i64>) -> Result<bool, String> {
+        let mut conn = self.lib.connect()?;
+        // Immediate for the same reason as in `record`: the position lookup
+        // in `append_to_playlist` reads before it writes.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if !playlist_exists(&tx, playlist_id)? {
+            return Err("the playlist no longer exists".into());
+        }
+        let track_id = match by_song {
+            Some(id) => Some(id),
+            None => find_by_video_id(&tx, video_id)?,
+        };
+        let Some(track_id) = track_id else {
+            return Ok(false);
+        };
+        let added = append_to_playlist(&tx, playlist_id, track_id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(added)
     }
 
     fn settle<R: Runtime>(&self, app: &AppHandle<R>, job_id: u64, phase: JobPhase, detail: String) {
@@ -1508,6 +1791,49 @@ impl Downloads {
         });
         self.publish(app);
     }
+}
+
+/// The typed "Save to" folder, as the absolute path everything downstream needs.
+///
+/// Checked here because nothing after this point can recover from it. A
+/// relative path would be stored in the library relative to whatever the
+/// working directory happened to be, which a launch from the desktop changes,
+/// and every row would then point at nothing. A leading `~` is worse: yt-dlp
+/// expands it itself, Rust does not, so `create_dir_all` makes a literal `./~`
+/// while the download goes to the home folder — and the archive and the
+/// scratch sweep quietly stop pointing where yt-dlp is working.
+fn resolve_destination(destination: Option<String>) -> Result<Option<String>, String> {
+    resolve_destination_in(destination, std::env::var_os("HOME").as_deref())
+}
+
+fn resolve_destination_in(
+    destination: Option<String>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = destination.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    let home = home.filter(|h| !h.is_empty()).map(PathBuf::from);
+    let path = match (raw.as_str(), &home) {
+        ("~", Some(home)) => home.clone(),
+        (r, Some(home)) if r.starts_with("~/") => home.join(r[2..].trim_start_matches('/')),
+        _ => PathBuf::from(&raw),
+    };
+    if !path.is_absolute() {
+        return Err(format!(
+            "\"{raw}\" is not a full path — enter one such as /home/you/Music"
+        ));
+    }
+    Ok(Some(path.display().to_string()))
+}
+
+/// What [`Downloads::commit`] wrote.
+#[derive(Debug)]
+struct Committed {
+    track_id: i64,
+    /// The target playlist was deleted while the import waited; the track is
+    /// in the library but in no playlist.
+    playlist_gone: bool,
 }
 
 fn trim_history(queue: &mut Queue) {
@@ -1911,10 +2237,11 @@ total nonsense on this line
 
         // `Tools::discover` probes `--version` before every job, exactly as it
         // does against the real binary, so the fake has to answer it and exit
-        // rather than starting a download.
+        // rather than starting a download. The listing pass that reads titles
+        // before a download prints `<script>.list` if a test wrote one.
         let ytdlp = root.join("fake-yt-dlp");
         let guarded = format!(
-            "#!/bin/sh\ncase \"$1\" in --version) echo 2026.07.04; exit 0;; esac\n{}",
+            "#!/bin/sh\ncase \"$1\" in --version) echo 2026.07.04; exit 0;; --flat-playlist) [ -f \"$0.list\" ] && cat \"$0.list\"; exit 0;; esac\n{}",
             script.trim_start_matches("#!/bin/sh\n")
         );
         std::fs::write(&ytdlp, guarded).expect("write script");
@@ -2138,6 +2465,9 @@ exit 0
         let app = tauri::test::mock_app();
         let handle = app.handle().clone();
 
+        // A real file: a row whose audio has gone is not "held".
+        let already = fx.root.join("already.mp3");
+        std::fs::write(&already, b"bytes").expect("write");
         let existing = {
             let conn = fx.lib.connect().expect("connect");
             insert_imported(
@@ -2148,7 +2478,7 @@ exit 0
                     uploader: None,
                     url: "https://youtu.be/aaaaaaaaaaa".into(),
                     duration: Some(60.0),
-                    path: "/tmp/already.mp3".into(),
+                    path: already.display().to_string(),
                 },
             )
             .expect("seed")
@@ -2185,6 +2515,243 @@ exit 0
         let items = crate::library::playlist_items(&conn, playlist).expect("items");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].track.id, existing);
+    }
+
+    /// A different upload of a song already held — here a lyric video of a
+    /// track scanned in from a folder — is skipped rather than downloaded again,
+    /// and so is the second copy of a song that a playlist lists twice.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reupload_of_a_held_song_is_skipped() {
+        // Honours the archive the way yt-dlp does; anything it does not list
+        // would be "downloaded", which the test then catches as a row.
+        let script = r#"#!/bin/sh
+archive=""
+prev=""
+for a in "$@"; do [ "$prev" = "--download-archive" ] && archive="$a"; prev="$a"; done
+for id in bbbbbbbbbbb ccccccccccc ddddddddddd; do
+  if grep -q "youtube $id" "$archive"; then
+    printf '[download] %s: has already been recorded in the archive\n' "$id"
+  else
+    printf 'MAIP-META {"id": "%s", "title": "Fresh"}\n' "$id"
+  fi
+done
+exit 0
+"#;
+        let fx = fixture("songdedup", script);
+        std::fs::write(
+            fx.ytdlp.with_extension("list"),
+            concat!(
+                "MAIP-ENTRY {\"id\": \"bbbbbbbbbbb\", \"title\": \"Neon Coast - Midnight Drive (Lyrics)\", \"uploader\": \"Lyric Hub\", \"duration\": 204}\n",
+                "MAIP-ENTRY {\"id\": \"ccccccccccc\", \"title\": \"Glass Tide\", \"channel\": \"Neon Coast - Topic\"}\n",
+                "MAIP-ENTRY {\"id\": \"ddddddddddd\", \"title\": \"Neon Coast - Glass Tide [Official Audio]\"}\n",
+            ),
+        )
+        .expect("write listing");
+        let held = fx.root.join("midnight-drive.flac");
+        std::fs::write(&held, b"bytes").expect("write");
+        {
+            let conn = fx.lib.connect().expect("connect");
+            crate::library::insert_local(
+                &conn,
+                &crate::library::LocalTrack {
+                    title: "Midnight Drive".into(),
+                    artist: Some("Neon Coast".into()),
+                    genre: None,
+                    duration: Some(200.0),
+                    path: held.display().to_string(),
+                },
+            )
+            .expect("seed");
+        }
+
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let downloads = Downloads::with_ytdlp(fx.lib.clone(), Some(fx.ytdlp.clone()));
+        spawn_worker(downloads.clone(), handle.clone());
+        let report = downloads
+            .enqueue(&handle, "https://www.youtube.com/playlist?list=PLx", None, true, None)
+            .expect("enqueue");
+        let job_id = report.lines[0].job_id.expect("job id");
+
+        wait_until("the job to settle", || {
+            downloads.jobs().iter().any(|j| j.id == job_id && j.phase.settled())
+        });
+        let job = downloads.jobs().into_iter().find(|j| j.id == job_id).expect("job");
+        // bbbb is the held song and is skipped. dddd repeats cccc, but neither
+        // is held, so both go to yt-dlp: if cccc turned out to be blocked,
+        // skipping dddd on a guess would leave the song with no copy at all.
+        assert_eq!(job.skipped, 1, "{job:?}");
+        assert_eq!(job.added, 0);
+        downloads.shutdown();
+    }
+
+    /// An import aimed at a playlist files the entries it skips there too —
+    /// both the one held under its own ID and the one held as a different
+    /// upload of the same song, which has no row under its ID to look up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_skipped_entry_still_joins_the_target_playlist() {
+        let script = r#"#!/bin/sh
+for id in aaaaaaaaaaa bbbbbbbbbbb; do
+  printf '[download] %s: has already been recorded in the archive\n' "$id"
+done
+exit 0
+"#;
+        let fx = fixture("heldjoin", script);
+        std::fs::write(
+            fx.ytdlp.with_extension("list"),
+            concat!(
+                "MAIP-ENTRY {\"id\": \"aaaaaaaaaaa\", \"title\": \"Same Upload\"}\n",
+                "MAIP-ENTRY {\"id\": \"bbbbbbbbbbb\", \"title\": \"Neon Coast - Midnight Drive (Lyrics)\"}\n",
+            ),
+        )
+        .expect("write listing");
+        let (by_id, by_song, playlist) = {
+            let conn = fx.lib.connect().expect("connect");
+            let a = fx.root.join("same.opus");
+            let b = fx.root.join("midnight.flac");
+            std::fs::write(&a, b"bytes").expect("write");
+            std::fs::write(&b, b"bytes").expect("write");
+            let by_id = insert_imported(
+                &conn,
+                &ImportedTrack {
+                    video_id: "aaaaaaaaaaa".into(),
+                    title: "Same Upload".into(),
+                    uploader: None,
+                    url: "https://youtu.be/aaaaaaaaaaa".into(),
+                    duration: Some(60.0),
+                    path: a.display().to_string(),
+                },
+            )
+            .expect("seed");
+            let by_song = crate::library::insert_local(
+                &conn,
+                &crate::library::LocalTrack {
+                    title: "Midnight Drive".into(),
+                    artist: Some("Neon Coast".into()),
+                    genre: None,
+                    duration: Some(200.0),
+                    path: b.display().to_string(),
+                },
+            )
+            .expect("seed");
+            let pl = crate::library::new_playlist(&conn, "Gym").expect("playlist");
+            (by_id, by_song, pl)
+        };
+
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let downloads = Downloads::with_ytdlp(fx.lib.clone(), Some(fx.ytdlp.clone()));
+        spawn_worker(downloads.clone(), handle.clone());
+        let report = downloads
+            .enqueue(&handle, "https://www.youtube.com/playlist?list=PLx", Some(playlist), true, None)
+            .expect("enqueue");
+        let job_id = report.lines[0].job_id.expect("job id");
+        wait_until("the job to settle", || {
+            downloads.jobs().iter().any(|j| j.id == job_id && j.phase.settled())
+        });
+        let job = downloads.jobs().into_iter().find(|j| j.id == job_id).expect("job");
+        assert_eq!(job.phase, JobPhase::Skipped, "{job:?}");
+        assert_eq!(job.skipped, 2);
+
+        let conn = fx.lib.connect().expect("connect");
+        let mut ids: Vec<i64> = crate::library::playlist_items(&conn, playlist)
+            .expect("items")
+            .into_iter()
+            .map(|i| i.track.id)
+            .collect();
+        ids.sort();
+        let mut want = vec![by_id, by_song];
+        want.sort();
+        assert_eq!(ids, want);
+        downloads.shutdown();
+    }
+
+    /// A playlist deleted while the import waited costs the membership, not
+    /// the download; and a row whose file was deleted by hand is pointed at
+    /// the fresh one rather than duplicated.
+    #[test]
+    fn a_commit_survives_a_deleted_playlist_and_repoints_a_lost_file() {
+        let fx = fixture("record", "#!/bin/sh\nexit 0\n");
+        let downloads = Downloads::with_ytdlp(fx.lib.clone(), Some(fx.ytdlp.clone()));
+        let meta = Meta {
+            id: "aaaaaaaaaaa".into(),
+            title: Some("Fresh".into()),
+            uploader: None,
+            channel: None,
+            duration: Some(42.0),
+            webpage_url: None,
+        };
+        let (playlist, old) = {
+            let conn = fx.lib.connect().expect("connect");
+            let pl = crate::library::new_playlist(&conn, "Chill").expect("playlist");
+            conn.execute("DELETE FROM playlists WHERE id = ?1", [pl]).expect("delete");
+            let old = insert_imported(
+                &conn,
+                &ImportedTrack {
+                    video_id: "aaaaaaaaaaa".into(),
+                    title: "Fresh".into(),
+                    uploader: None,
+                    url: "https://youtu.be/aaaaaaaaaaa".into(),
+                    duration: None,
+                    path: fx.root.join("deleted-by-hand.opus").display().to_string(),
+                },
+            )
+            .expect("seed");
+            (pl, old)
+        };
+        let file = fx.root.join("Fresh.opus");
+        std::fs::write(&file, b"bytes").expect("write");
+
+        let done = downloads.commit(&meta, &file, Some(playlist)).expect("commit");
+        assert!(done.playlist_gone);
+        assert_eq!(done.track_id, old, "the old row is reused");
+        assert!(file.is_file(), "the download is kept");
+        let rows = ready_rows(&fx.lib);
+        assert_eq!(rows, vec![("aaaaaaaaaaa".to_string(), file.display().to_string())]);
+    }
+
+    #[test]
+    fn enqueue_refuses_a_deleted_playlist_and_a_relative_folder() {
+        let fx = fixture("refuse", "#!/bin/sh\nexit 0\n");
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let downloads = Downloads::with_ytdlp(fx.lib.clone(), Some(fx.ytdlp.clone()));
+        let url = "https://youtu.be/aaaaaaaaaaa";
+
+        let err = downloads.enqueue(&handle, url, Some(9999), false, None).unwrap_err();
+        assert!(err.contains("no longer exists"), "{err}");
+        let err = downloads
+            .enqueue(&handle, url, None, false, Some("Music".into()))
+            .unwrap_err();
+        assert!(err.contains("full path"), "{err}");
+        assert!(downloads.jobs().is_empty(), "nothing was queued");
+
+        // The same video twice in one paste, then again while it waits: one job.
+        // No worker is running, so the first job stays queued.
+        let report = downloads
+            .enqueue(&handle, &format!("{url}\nhttps://www.youtube.com/watch?v=aaaaaaaaaaa"), None, false, None)
+            .expect("enqueue");
+        assert_eq!((report.queued, report.duplicates), (1, 1));
+        assert_eq!(report.lines[1].reason, "already queued");
+        let again = downloads.enqueue(&handle, url, None, false, None).expect("enqueue");
+        assert_eq!((again.queued, again.duplicates), (0, 1));
+        assert_eq!(downloads.jobs().len(), 1);
+    }
+
+    #[test]
+    fn a_typed_folder_is_made_absolute_or_refused() {
+        let home = Some(std::ffi::OsStr::new("/home/you"));
+        let r = |d: &str| resolve_destination_in(Some(d.into()), home);
+        assert_eq!(r("~").unwrap().as_deref(), Some("/home/you"));
+        assert_eq!(r("~/Music").unwrap().as_deref(), Some("/home/you/Music"));
+        assert_eq!(r("  /mnt/share/Music ").unwrap().as_deref(), Some("/mnt/share/Music"));
+        assert_eq!(r("   ").unwrap(), None);
+        assert_eq!(resolve_destination_in(None, home).unwrap(), None);
+        assert!(r("Music").is_err());
+        assert!(r("~other/Music").is_err());
+        assert!(resolve_destination_in(Some("~/Music".into()), None).is_err());
     }
 
     /// The real thing, against the real network: 19 seconds of public-domain
@@ -2309,9 +2876,20 @@ exit 0
             webpage_url: None,
         };
 
-        // No playlist 9999: the append fails once the track row is already in.
+        // The append fails once the track row is already in. A missing
+        // playlist no longer does that — `record` keeps the track and drops the
+        // membership — so a trigger stands in for a write that fails late.
+        let playlist = {
+            let conn = lib.connect().expect("connect");
+            conn.execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON playlist_items
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("trigger");
+            crate::library::new_playlist(&conn, "Mix").expect("playlist")
+        };
         let err = downloads
-            .commit(&meta, &file, Some(9999))
+            .commit(&meta, &file, Some(playlist))
             .expect_err("the commit cannot succeed");
 
         assert!(

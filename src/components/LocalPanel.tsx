@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 
 import { EVENTS, onBackendEvent, pickMusicFolders } from "../api";
 import type { ScanProgress, ScanReport } from "../types";
+import { useDrawer } from "./useDrawer";
+import { Icon } from "./icons";
 
 interface Props {
   open: boolean;
@@ -25,14 +27,7 @@ export function LocalPanel({ open, onClose, onScan, scanning }: Props) {
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [report, setReport] = useState<ScanReport | null>(null);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, open]);
+  const drawerRef = useDrawer(open, onClose);
 
   useEffect(
     () =>
@@ -63,6 +58,7 @@ export function LocalPanel({ open, onClose, onScan, scanning }: Props) {
         aria-hidden="true"
       />
       <section
+        ref={drawerRef}
         className={open ? "genpanel is-open" : "genpanel"}
         aria-label="Add music from this machine"
         aria-hidden={!open}
@@ -70,7 +66,7 @@ export function LocalPanel({ open, onClose, onScan, scanning }: Props) {
         <header className="gp-head">
           <span className="gp-title">Add music from this machine</span>
           <button type="button" className="gp-close" onClick={onClose} aria-label="Close">
-            ×
+            <Icon name="close" />
           </button>
         </header>
 
@@ -80,6 +76,7 @@ export function LocalPanel({ open, onClose, onScan, scanning }: Props) {
             <textarea
               className="input is-area"
               rows={4}
+              data-autofocus
               value={text}
               spellCheck={false}
               placeholder={

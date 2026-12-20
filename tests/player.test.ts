@@ -10,7 +10,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { flush, install, makeTrack } from "./harness.ts";
+import { deferred, flush, install, makeTrack } from "./harness.ts";
 import { ShuffleBag } from "../src/audio/shuffle.ts";
 
 /** Play the given list in order, then stop. */
@@ -261,9 +261,10 @@ test("C1: a resolver that rejects mid-session does not strand the player", async
 
   assert.equal(await player.play(a), true);
   await harness.advance(1);
-  // B could not be armed, so nothing is queued — and the UI is told so.
-  assert.equal(player.queuedTrack, null);
-  assert.equal(harness.last("queued").track, null);
+  // B could not be armed, so the preload asks again and queues C instead of
+  // leaving the deck empty and the end of A to a hard cut.
+  assert.equal(player.queuedTrack?.id, c.id);
+  assert.equal(harness.last("queued").track?.id, c.id);
 
   // Run A out. The end of a track is where the unhandled rejection used to
   // escape: `advance()` threw, no event was emitted, and the transport was
@@ -629,4 +630,254 @@ test("m8: skip plays the queued track, so a shuffle cycle loses no draw", async 
     played.push(player.currentTrack?.id ?? -1);
   }
   assert.equal(new Set(played).size, 6, "six skips through six tracks hear all six");
+});
+
+/* --- review fixes: the interface lets go of what the player let go of ------- */
+
+test("a fade cancelled by a skip clears the handover in the interface", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const [a, b, c] = [makeTrack(1), makeTrack(2), makeTrack(3)];
+  playInOrder(player, [a, b, c]);
+  await player.play(a);
+  await harness.advance(13);
+  assert.equal(player.isCrossfading, true);
+  assert.ok(harness.last("crossfade").progress < 1);
+
+  // The UI only drops `fade` on progress >= 1. Without a closing event a skip
+  // left the accent blended and "Handing to" showing for the next track.
+  await player.skip();
+  assert.equal(player.isCrossfading, false);
+  assert.ok(harness.last("crossfade").progress >= 1, "the cancelled fade is announced as over");
+});
+
+test("stop resets the scrub rather than leaving the last track's clock", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  let last = null;
+  player.on("progress", (event) => {
+    last = event;
+  });
+  const a = makeTrack(1);
+  playInOrder(player, [a]);
+  harness.setDuration(a.id, 30);
+  await player.play(a);
+  await harness.advance(5);
+  assert.ok(last.position > 0);
+
+  player.stop();
+  assert.deepEqual(last, { track: null, position: 0, duration: 0 });
+});
+
+/* --- review fixes: two skips move two tracks ------------------------------- */
+
+test("a second skip while the first is still resolving moves past it", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const tracks = [makeTrack(1), makeTrack(2), makeTrack(3), makeTrack(4)];
+  const [a, b, c] = tracks;
+  // Nothing armed, so the first skip has to go through a resolve.
+  playInOrder(player, tracks);
+  await player.play(a);
+  await flush();
+  // Throw the preload away so the skip cannot simply promote the idle deck.
+  player.setNextSelector(() => null);
+  player.requeue();
+  await flush();
+  assert.equal(player.queuedTrack, null);
+  playInOrder(player, tracks);
+
+  const gate = harness.stall(b.id);
+  const first = player.skip();
+  await Promise.resolve();
+  // Second press lands while B's URL is still on its way.
+  const second = player.skip();
+  gate.resolve();
+  await Promise.all([first, second]);
+  await flush();
+
+  assert.equal(player.currentTrack?.id, c.id, "two presses of Next, two tracks on");
+});
+
+test("skip hands over to the buffered idle deck instead of reloading it", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const [a, b, c] = [makeTrack(1), makeTrack(2), makeTrack(3)];
+  playInOrder(player, [a, b, c]);
+  await player.play(a);
+  await flush();
+  const idle = player.activeDeck === "A" ? "B" : "A";
+  assert.equal(player.queuedTrack?.id, b.id);
+  const resolvedBefore = harness.resolveCalls.filter((id) => id === b.id).length;
+
+  await player.skip();
+  await flush();
+
+  assert.equal(player.currentTrack?.id, b.id);
+  assert.equal(player.activeDeck, idle, "the deck B was buffered on is the one now playing");
+  assert.equal(
+    harness.resolveCalls.filter((id) => id === b.id).length,
+    resolvedBefore,
+    "B's file was not resolved a second time",
+  );
+  // A double skip right after a promotion goes on from B, not from A.
+  await player.skip();
+  await flush();
+  assert.equal(player.currentTrack?.id, c.id);
+});
+
+test("the pause that precedes ended does not flip the transport to Play", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const a = makeTrack(1);
+  playInOrder(player, [a]);
+  await player.play(a);
+  await harness.advance(1);
+  const el = harness.activeEl();
+  const reports = harness.named("statechange").length;
+
+  el.paused = true;
+  el.ended = true;
+  el.dispatch("pause");
+  assert.equal(harness.named("statechange").length, reports, "ended will advance; say nothing yet");
+});
+
+/* --- review fixes: a queued file that will not play is replaced ------------ */
+
+test("a queued track whose file will not decode is replaced, not retried every tick", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const [a, b, c] = [makeTrack(1), makeTrack(2), makeTrack(3)];
+  let skipB = false;
+  player.setNextSelector((current) => {
+    if (current === null || current.id === a.id) return skipB ? c : b;
+    if (current.id === b.id) return c;
+    return null;
+  });
+  const unplayable = [];
+  player.on("unplayable", ({ track }) => unplayable.push(track.id));
+
+  await player.play(a);
+  await flush();
+  assert.equal(player.queuedTrack?.id, b.id);
+
+  // The engine refuses B's file after it was armed.
+  skipB = true;
+  harness.idleEl().dispatch("error");
+  await flush();
+
+  assert.deepEqual(unplayable, [b.id], "the selector's owner is told B is dead");
+  assert.equal(player.queuedTrack?.id, c.id, "and something else is queued in its place");
+
+  await harness.advance(25);
+  assert.equal(player.currentTrack?.id, c.id);
+});
+
+test("a fade whose incoming play() fails is not re-attempted every tick", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const [a, b] = [makeTrack(1), makeTrack(2)];
+  playInOrder(player, [a, b]);
+  await player.play(a);
+  await flush();
+  const idle = harness.idleEl();
+  idle.play = () => Promise.reject(new Error("unsupported codec"));
+
+  await harness.advance(14);
+  const errors = harness.named("error").filter((e) => e.payload.message === "unsupported codec");
+  assert.equal(errors.length, 1, "one failure, one notice");
+  assert.equal(player.isCrossfading, false);
+  assert.ok(harness.last("crossfade").progress >= 1, "and the interface lets go of the fade");
+});
+
+/* --- review fixes: a discarded draw goes back into the bag ----------------- */
+
+test("clicking another row returns the discarded shuffle draw", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const library = Array.from({ length: 6 }, (_, i) => makeTrack(i + 1));
+  const bag = new ShuffleBag();
+  bag.setLibrary(library);
+  player.setNextSelector((current) => bag.next(current));
+  player.on("discarded", ({ track }) => bag.unmark(track.id));
+
+  const first = bag.next(null);
+  await player.play(first);
+  await flush();
+  const remaining = bag.remaining;
+  const drawn = player.queuedTrack;
+  assert.ok(drawn !== null);
+
+  // Audition a row that is neither playing nor queued.
+  const pick = library.find((track) => track.id !== first.id && track.id !== drawn.id);
+  bag.markPlayed(pick.id);
+  await player.play(pick);
+  await flush();
+
+  // The click itself took one track and the new preload drew another; the
+  // draw it replaced was handed back, so the bag is down by exactly those two.
+  assert.equal(bag.remaining, remaining - 2 + 1);
+  assert.notEqual(player.queuedTrack, null);
+});
+
+test("requeue replaces what is armed with what the selector says now", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const [a, b, c] = [makeTrack(1), makeTrack(2), makeTrack(3)];
+  let next = b;
+  player.setNextSelector(() => next);
+  const discarded = [];
+  player.on("discarded", ({ track }) => discarded.push(track.id));
+
+  await player.play(a);
+  await flush();
+  assert.equal(player.queuedTrack?.id, b.id);
+
+  next = c;
+  player.requeue();
+  await flush();
+  assert.equal(player.queuedTrack?.id, c.id);
+  assert.deepEqual(discarded, [b.id]);
+});
+
+test("a requeue while play() settles does not swallow the track change", async (t) => {
+  const harness = install();
+  t.after(() => harness.dispose());
+  const { player } = harness;
+
+  const [a, b] = [makeTrack(1), makeTrack(2)];
+  player.setNextSelector(() => b);
+  const hold = deferred();
+  harness.activeEl().pendingPlay = hold;
+
+  const started = player.play(a);
+  await flush();
+  // The URL has resolved and `a` is current, but its play() has not settled —
+  // the moment a genre change or a library reload calls requeue.
+  player.requeue();
+  hold.resolve();
+  assert.equal(await started, true, "the start still counts as started");
+  await flush();
+
+  const changes = harness.named("trackchange").map((event) => event.payload.track?.id);
+  assert.deepEqual(changes, [a.id], "and the interface was told about it");
+  assert.equal(player.queuedTrack?.id, b.id, "the start queued the next track itself");
 });

@@ -891,9 +891,255 @@ pub fn update_local_meta(conn: &Connection, id: i64, t: &LocalTrack) -> Result<(
     Ok(())
 }
 
-/// Every `video_id` already imported. Handed to `yt-dlp --download-archive` so
-/// expanding a playlist skips what we already have instead of re-fetching it.
+/// Bracketed or trailing words that mark an upload's packaging rather than a
+/// different recording. A "(Live)" or "(Remix)" is a different song and keeps
+/// its brackets; "(Official Video)" and "[Lyrics]" are the same audio.
+const PACKAGING: &[&str] = &[
+    "official", "video", "audio", "lyric", "lyrics", "visualizer", "visualiser", "hd", "hq",
+    "4k", "mv", "m/v", "explicit", "clean", "music video", "full song", "color coded",
+];
+
+/// Words that make a bracket a different recording even when it also says
+/// "video": "(Live Video)" is not the studio track.
+const DISTINCT: &[&str] = &[
+    "live", "remix", "mix", "cover", "acoustic", "version", "edit", "instrumental", "slowed",
+    "sped", "nightcore", "reverb", "remaster", "remastered", "demo", "karaoke", "8d", "extended",
+];
+
+/// A key that identifies a *song* rather than an upload, so the same track
+/// re-uploaded by a lyric channel, a Topic channel or the artist's own channel —
+/// or already scanned in from a folder — is recognised as already held.
+///
+/// Shape: `artist - song`, lowercased, punctuation folded to spaces, packaging
+/// brackets and `feat.` credits dropped. The artist comes from an
+/// `Artist - Song` title when there is one, else from the channel or tag.
+/// Without any artist the key is the song alone, which only ever matches
+/// another artist-less key: an untagged "Intro" must not swallow every
+/// "Somebody - Intro" on YouTube.
+pub fn song_key(title: &str, artist: Option<&str>) -> Option<String> {
+    let lower = title.to_lowercase();
+    let stripped = strip_packaging(&lower);
+    let (artist_part, song_part) = match split_artist(&stripped) {
+        Some((a, s)) => (Some(a.to_string()), s.to_string()),
+        None => (artist.map(clean_channel).filter(|a| !a.is_empty()), stripped.clone()),
+    };
+    let song = fold(&strip_feat(&song_part));
+    if song.is_empty() {
+        return None;
+    }
+    match artist_part.map(|a| fold(&strip_feat(&a))) {
+        Some(a) if !a.is_empty() => Some(format!("{a} - {song}")),
+        _ => Some(song),
+    }
+}
+
+fn split_artist(title: &str) -> Option<(&str, &str)> {
+    [" - ", " – ", " — ", " -- "]
+        .iter()
+        .filter_map(|sep| title.split_once(sep))
+        .min_by_key(|(a, _)| a.len())
+        .filter(|(a, s)| !a.trim().is_empty() && !s.trim().is_empty())
+}
+
+/// "Artist - Topic", "ArtistVEVO", "Artist Official" → "artist".
+fn clean_channel(channel: &str) -> String {
+    let mut c = channel.trim().to_lowercase();
+    for suffix in [" - topic", "vevo", " official", " music"] {
+        if c.len() > suffix.len() + 1 {
+            if let Some(rest) = c.strip_suffix(suffix) {
+                c = rest.trim_end().to_string();
+            }
+        }
+    }
+    c
+}
+
+/// Drop `( … )`, `[ … ]` and `【 … 】` groups that only describe packaging, and
+/// a trailing `| Official Video` style suffix.
+fn strip_packaging(s: &str) -> String {
+    let is_packaging = |inner: &str| {
+        let words = format!(" {} ", fold(inner));
+        let has = |p: &&str| words.contains(&format!(" {} ", fold(p)));
+        words.trim() != "" && !DISTINCT.iter().any(has) && PACKAGING.iter().any(has)
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find(['(', '[', '【']) {
+        let open = rest[start..].chars().next().unwrap();
+        let close = match open {
+            '(' => ')',
+            '[' => ']',
+            _ => '】',
+        };
+        let after = start + open.len_utf8();
+        match rest[after..].find(close) {
+            Some(len) => {
+                let inner = &rest[after..after + len];
+                out.push_str(&rest[..start]);
+                if !is_packaging(inner) {
+                    out.push_str(&rest[start..after + len + close.len_utf8()]);
+                }
+                rest = &rest[after + len + close.len_utf8()..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    if let Some((head, tail)) = out.rsplit_once('|') {
+        if is_packaging(tail) {
+            return head.to_string();
+        }
+    }
+    out
+}
+
+/// "song ft. someone" → "song". Only whole words, so "often" survives.
+fn strip_feat(s: &str) -> String {
+    let folded = fold(s);
+    let words: Vec<&str> = folded.split(' ').collect();
+    match words.iter().position(|w| matches!(*w, "feat" | "ft" | "featuring")) {
+        Some(0) | None => folded,
+        Some(i) => words[..i].join(" "),
+    }
+}
+
+/// Lowercase alphanumerics separated by single spaces.
+fn fold(s: &str) -> String {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A track that holds a song, as far as the importer needs to know it.
+#[derive(Debug, Clone)]
+pub struct HeldSong {
+    pub id: i64,
+    pub duration: Option<f64>,
+    pub path: Option<String>,
+}
+
+/// Every playable track by [`song_key`], whatever its source.
+///
+/// Deliberately no filesystem access: a library scanned off a network share
+/// that has since hung would block every import on a `stat` that never
+/// returns. Whether a matched file is still there is asked of the one or two
+/// rows that actually match, in [`held_song`].
+pub fn song_keys(conn: &Connection) -> Result<std::collections::HashMap<String, Vec<HeldSong>>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, title, uploader, duration, path FROM tracks WHERE status = 'ready' ORDER BY id")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut keys: std::collections::HashMap<String, Vec<HeldSong>> = std::collections::HashMap::new();
+    for row in rows {
+        let (id, title, artist, duration, path) = row.map_err(|e| e.to_string())?;
+        if let Some(key) = song_key(&title, artist.as_deref()) {
+            keys.entry(key).or_default().push(HeldSong { id, duration, path });
+        }
+    }
+    Ok(keys)
+}
+
+/// Whether two lengths could be one recording.
+///
+/// A title alone cannot tell two albums' "Intro" apart, so a match on the key
+/// also has to agree on length. The tolerance is wide on purpose — an official
+/// video often carries a spoken intro or an outro card the audio upload lacks —
+/// but two different songs of one name rarely land within it. An unknown length
+/// on either side is no evidence against.
+pub fn same_length(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) if a > 0.0 && b > 0.0 => (a - b).abs() <= 10.0_f64.max(a.max(b) * 0.15),
+        _ => true,
+    }
+}
+
+/// The held track an entry of this song and length duplicates, if any.
+pub fn held_song(candidates: &[HeldSong], duration: Option<f64>) -> Option<i64> {
+    candidates
+        .iter()
+        .filter(|h| same_length(h.duration, duration))
+        .find(|h| !h.path.as_deref().is_some_and(|p| is_gone(Path::new(p))))
+        .map(|h| h.id)
+}
+
+/// Row id of an import of `video_id` whose file is still there.
+///
+/// The duplicate check the importer runs before downloading. A row whose file
+/// was deleted by hand would otherwise answer "already in the library" for a
+/// song that cannot be played, and the only way out would be knowing to press
+/// Refresh first. Such a row is not dropped here; [`repoint_imported`] gives it
+/// the fresh file once the download lands, keeping its play count and its
+/// playlist memberships.
+pub fn find_live_by_video_id(conn: &Connection, video_id: &str) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT id, path FROM tracks WHERE video_id = ?1",
+        rusqlite::params![video_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+    )
+    .map(|(id, path)| match path {
+        Some(p) if is_gone(Path::new(&p)) => None,
+        _ => Some(id),
+    })
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other.to_string()),
+    })
+}
+
+/// Point an existing import's row at a freshly downloaded file.
+///
+/// Only called for a row whose old file has gone: the id — and with it the
+/// play count and every playlist entry — survives, and only what describes the
+/// file changes. A duration the probe could not read keeps the old one.
+pub fn repoint_imported(
+    conn: &Connection,
+    id: i64,
+    path: &str,
+    duration: Option<f64>,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE tracks SET path = ?2, duration = COALESCE(?3, duration), status = 'ready'
+         WHERE id = ?1",
+        rusqlite::params![id, path, duration],
+    )
+    .map_err(|e| format!("cannot update track {id}: {e}"))?;
+    Ok(())
+}
+
+/// Whether a playlist still exists.
+///
+/// Asked before a membership is written, because `playlist_items` references
+/// `playlists` and a playlist deleted while an import was queued would
+/// otherwise fail the insert — and with it the transaction that records a
+/// download the user still wants.
+pub fn playlist_exists(conn: &Connection, playlist_id: i64) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM playlists WHERE id = ?1)",
+        rusqlite::params![playlist_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Every `video_id` already imported whose file is still there. Handed to
+/// `yt-dlp --download-archive` so expanding a playlist skips what we already
+/// have instead of re-fetching it — and re-fetches what was deleted by hand,
+/// for the reason given on [`find_live_by_video_id`].
 pub fn imported_video_ids(conn: &Connection) -> Result<Vec<String>, String> {
+    // No `stat` here, for the reason on [`song_keys`]: the importer asks
+    // [`find_live_by_video_id`] about the few IDs a listing actually contains.
     let mut stmt = conn
         .prepare("SELECT video_id FROM tracks WHERE video_id IS NOT NULL")
         .map_err(|e| e.to_string())?;
@@ -1496,6 +1742,52 @@ fn apply_plan(conn: &Connection, planned: Vec<PlannedPlaylist>) -> Result<Curati
 mod tests {
     use super::*;
 
+    #[test]
+    fn one_song_from_many_uploads_has_one_key() {
+        let k = |t: &str, a: Option<&str>| song_key(t, a);
+        let want = k("Midnight Drive", Some("Neon Coast"));
+        assert_eq!(want.as_deref(), Some("neon coast - midnight drive"));
+        for (title, artist) in [
+            ("Neon Coast - Midnight Drive (Official Video)", Some("NeonCoastVEVO")),
+            ("Neon Coast - Midnight Drive [Lyrics]", Some("Some Lyric Channel")),
+            ("Midnight Drive", Some("Neon Coast - Topic")),
+            ("Midnight Drive (Official Audio)", Some("Neon Coast")),
+            ("NEON COAST – Midnight Drive ft. Someone | Official Music Video", None),
+            ("Neon Coast - Midnight Drive (feat. Someone) [HD]", None),
+        ] {
+            assert_eq!(k(title, artist), want, "{title} / {artist:?}");
+        }
+    }
+
+    #[test]
+    fn a_namesake_of_another_length_is_not_held() {
+        let held = [HeldSong { id: 1, duration: Some(95.0), path: None }];
+        // An official video with a spoken intro is still the song...
+        assert_eq!(held_song(&held, Some(104.0)), Some(1));
+        // ...a second album's "Intro" of another length is not.
+        assert_eq!(held_song(&held, Some(130.0)), None);
+        // Nothing known about the length is no evidence against.
+        assert_eq!(held_song(&held, None), Some(1));
+    }
+
+    #[test]
+    fn a_different_recording_or_artist_is_not_a_duplicate() {
+        let k = |t: &str, a: Option<&str>| song_key(t, a);
+        let base = k("Neon Coast - Midnight Drive", None);
+        for (title, artist) in [
+            ("Neon Coast - Midnight Drive (Live Video)", None),
+            ("Neon Coast - Midnight Drive (Remix)", None),
+            ("Neon Coast - Midnight Drive [Slowed + Reverb]", None),
+            ("Other Band - Midnight Drive", None),
+            ("Midnight Drive", None),
+        ] {
+            assert_ne!(k(title, artist), base, "{title}");
+        }
+        // An artist-less title never matches an artist's song of that name.
+        assert_ne!(k("Intro", None), k("Intro", Some("Somebody")));
+        assert_eq!(k("(Official Video)", None), None);
+    }
+
     /// A migrated database in its own temp directory, removed on drop.
     struct TempLib {
         root: PathBuf,
@@ -1836,6 +2128,11 @@ mod tests {
             find_by_video_id(&conn, "jNQXAC9IVRw").expect("lookup"),
             Some(first)
         );
+        // `add_track` points at a file that is not there; the archive only
+        // lists imports whose audio is, so give this one a real file.
+        let file = tmp.root.join("zoo.mp3");
+        std::fs::write(&file, b"x").expect("write");
+        repoint_imported(&conn, first, &file.display().to_string(), None).expect("repoint");
         assert_eq!(find_by_video_id(&conn, "aaaaaaaaaaa").expect("lookup"), None);
 
         let again = insert_imported(
@@ -1855,6 +2152,65 @@ mod tests {
             imported_video_ids(&conn).expect("ids"),
             vec!["jNQXAC9IVRw".to_string()]
         );
+    }
+
+    /// A row whose file was deleted by hand is not "held": it must not block
+    /// the re-download that is the only way of getting it back. A row whose
+    /// whole folder has gone — an unmounted share — still is.
+    #[test]
+    fn an_import_whose_file_is_gone_is_not_held() {
+        let tmp = temp_lib("live");
+        let conn = tmp.lib.connect().expect("connect");
+        std::fs::create_dir_all(&tmp.root).expect("mkdir");
+
+        let present = tmp.root.join("present.opus");
+        std::fs::write(&present, b"x").expect("write");
+        let deleted = tmp.root.join("deleted.opus");
+        let unmounted = tmp.root.join("share").join("away.opus");
+
+        let mut ids = Vec::new();
+        for (vid, title, path) in [
+            ("aaaaaaaaaaa", "Neon Coast - Here", &present),
+            ("bbbbbbbbbbb", "Neon Coast - Deleted", &deleted),
+            ("ccccccccccc", "Neon Coast - Away", &unmounted),
+        ] {
+            let id = add_track(&conn, vid, title);
+            repoint_imported(&conn, id, &path.display().to_string(), Some(60.0)).expect("repoint");
+            ids.push(id);
+        }
+
+        assert_eq!(find_live_by_video_id(&conn, "aaaaaaaaaaa").unwrap(), Some(ids[0]));
+        assert_eq!(find_live_by_video_id(&conn, "bbbbbbbbbbb").unwrap(), None);
+        assert_eq!(find_live_by_video_id(&conn, "ccccccccccc").unwrap(), Some(ids[2]));
+        // The plain lookup still sees it: that is how the importer finds the
+        // row to repoint instead of inserting a second one.
+        assert_eq!(find_by_video_id(&conn, "bbbbbbbbbbb").unwrap(), Some(ids[1]));
+
+        // Building the sets never touches the disk; only a match is checked.
+        let keys = song_keys(&conn).expect("keys");
+        let held = |key: &str| keys.get(key).and_then(|c| held_song(c, Some(60.0)));
+        assert_eq!(held("neon coast - here"), Some(ids[0]));
+        assert_eq!(held("neon coast - deleted"), None);
+        assert_eq!(held("neon coast - away"), Some(ids[2]));
+
+        // Repointing keeps the row and its duration when the probe found none.
+        std::fs::write(&deleted, b"x").expect("write");
+        repoint_imported(&conn, ids[1], &deleted.display().to_string(), None).expect("repoint");
+        assert_eq!(find_live_by_video_id(&conn, "bbbbbbbbbbb").unwrap(), Some(ids[1]));
+        let duration: Option<f64> = conn
+            .query_row("SELECT duration FROM tracks WHERE id = ?1", [ids[1]], |r| r.get(0))
+            .unwrap();
+        assert_eq!(duration, Some(60.0));
+    }
+
+    #[test]
+    fn a_deleted_playlist_does_not_exist() {
+        let tmp = temp_lib("plexists");
+        let conn = tmp.lib.connect().expect("connect");
+        let pl = new_playlist(&conn, "Chill").expect("playlist");
+        assert!(playlist_exists(&conn, pl).unwrap());
+        conn.execute("DELETE FROM playlists WHERE id = ?1", [pl]).unwrap();
+        assert!(!playlist_exists(&conn, pl).unwrap());
     }
 
     // -- M4: nothing that touches the database may run on the IPC thread ------

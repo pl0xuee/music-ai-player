@@ -2,6 +2,7 @@ import type { Track } from "../types";
 import { creditFor, isGenerated, meaningfulGenre } from "../types";
 import type { DeckId } from "../audio/player";
 import { clock, key } from "../format";
+import { Icon } from "./icons";
 
 interface Props {
   track: Track | null;
@@ -24,94 +25,86 @@ export function NowPlaying({ track, deck, duration, onRate }: Props) {
   const tags = track === null ? [] : splitPrompt(track.prompt);
   const length = duration > 0 ? duration : (track?.duration ?? 0);
 
+  // One plain line of facts rather than a row of labelled chips: everything in
+  // it is self-describing ("128 BPM", "A minor", "4 plays"), so labels would
+  // only be noise.
+  const facts: string[] = [];
+  if (track !== null) {
+    if (isGenerated(track)) {
+      facts.push(track.genre, `${track.bpm} BPM`, key(track.keyScale));
+    } else {
+      facts.push(creditFor(track).value);
+      const genre = meaningfulGenre(track);
+      if (genre !== null) facts.push(genre);
+    }
+    facts.push(clock(length));
+    facts.push(track.playCount === 1 ? "1 play" : `${track.playCount} plays`);
+  }
+
   return (
     <section className="now" aria-label="Now playing">
       <Cover track={track} />
       <div className="now-body">
-      <div className="now-eyebrow">
-        <span>Now playing</span>
-        {/* The deck letter is the key to the colour the whole interface is
-            wearing, so it is named rather than left for the user to infer. */}
-        <span className="now-deck">Deck {deck}</span>
+        <div className="now-eyebrow">
+          <span>{track === null ? "Ready" : "Now playing"}</span>
+          {/* The deck letter is the key to the accent colour, so it is named
+              rather than left for the user to infer. */}
+          <span className="now-deck">Deck {deck}</span>
+        </div>
 
-        {/* Rating acts on this track, so it belongs beside it rather than in
-            the transport, where it sat among controls that act on playback. */}
-        {track !== null && (
-          <span className="rate">
-            <button
-              type="button"
-              className={rating === 1 ? "rate-btn is-on" : "rate-btn"}
-              onClick={() => onRate(rating === 1 ? 0 : 1)}
-              aria-pressed={rating === 1}
-              title="Star this track"
-              aria-label="Star this track"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M12 4.6l2.3 4.9 5.2.7-3.8 3.6 1 5.2-4.7-2.6-4.7 2.6 1-5.2L4.5 10.2l5.2-.7Z" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className={rating === -1 ? "rate-btn is-on" : "rate-btn"}
-              onClick={() => onRate(rating === -1 ? 0 : -1)}
-              aria-pressed={rating === -1}
-              title="Bury this track so shuffle stops offering it"
-              aria-label="Bury this track"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M5 7.5h14" />
-                <path d="M9.5 7.5V5.8h5v1.7" />
-                <path d="M6.6 7.5l.9 11h9l.9-11" />
-              </svg>
-            </button>
-          </span>
-        )}
-      </div>
-
-      {track === null ? (
-        <h1 className="now-title is-idle">Nothing playing. Pick a track, or press play.</h1>
-      ) : (
-        <h1 className={`now-title ${titleScale(track.title)}`} title={track.title}>
-          {track.title}
-        </h1>
-      )}
-
-      <div className="now-meta">
-        {track !== null && isGenerated(track) ? (
-          <>
-            <Cell label="Tempo" value={`${track.bpm} BPM`} accent />
-            <Cell label="Key" value={key(track.keyScale)} />
-            <Cell label="Genre" value={track.genre} />
-          </>
-        ) : track !== null ? (
-          <>
-            {/* Nothing imported or adopted has a tempo or key, so the space
-                goes to who made it instead of to two dashes. */}
-            <Cell label={creditFor(track).label} value={creditFor(track).value} accent />
-            {meaningfulGenre(track) !== null && (
-              <Cell label="Genre" value={meaningfulGenre(track) ?? ""} />
-            )}
-          </>
+        {track === null ? (
+          <h1 className="now-title is-idle">Nothing playing</h1>
         ) : (
-          <Cell label="Tempo" value="—" />
+          <h1 className={`now-title ${titleScale(track.title)}`} title={track.title}>
+            {track.title}
+          </h1>
         )}
-        <Cell label="Length" value={clock(length)} />
-        {track !== null && <Cell label="Plays" value={String(track.playCount)} />}
-      </div>
 
-      {tags.length > 0 && (
-        <div className="prompt">
-          <span className="prompt-key">Prompt</span>
-          <div className="prompt-tags">
+        <p className="now-meta">
+          {track === null
+            ? "Pick a track from the list, or press play to shuffle the library."
+            : facts.filter((fact) => fact !== "").join("  ·  ")}
+        </p>
+
+        {tags.length > 0 && (
+          <div className="prompt" aria-label="Prompt">
             {tags.map((tag) => (
               <span className="tag" key={tag}>
                 {tag}
               </span>
             ))}
           </div>
+        )}
+      </div>
+
+      {/* Rating acts on this track, so it sits beside it rather than in the
+          transport, among controls that act on playback. */}
+      {track !== null && (
+        <div className="rate">
+          <button
+            type="button"
+            className={rating === 1 ? "icon is-bordered is-on" : "icon is-bordered"}
+            onClick={() => onRate(rating === 1 ? 0 : 1)}
+            aria-pressed={rating === 1}
+            title={rating === 1 ? "Unstar" : "Star this track"}
+            aria-label="Star this track"
+          >
+            <Icon name="star" />
+          </button>
+          <button
+            type="button"
+            className={rating === -1 ? "icon is-bordered is-on" : "icon is-bordered"}
+            onClick={() => onRate(rating === -1 ? 0 : -1)}
+            aria-pressed={rating === -1}
+            title={
+              rating === -1 ? "Unbury" : "Bury this track so shuffle stops offering it"
+            }
+            aria-label="Bury this track"
+          >
+            <Icon name="bury" />
+          </button>
         </div>
       )}
-      </div>
     </section>
   );
 }
@@ -121,7 +114,7 @@ export function NowPlaying({ track, deck, duration, onRate }: Props) {
  * from the title, so each track keeps the same face every time it plays and
  * neighbours in the list are told apart at a glance.
  */
-function Cover({ track }: { track: Track | null }) {
+export function Cover({ track, small = false }: { track: Track | null; small?: boolean }) {
   const seed = hash(track?.title ?? "");
   const h1 = seed % 360;
   const h2 = (h1 + 50 + ((seed >> 9) % 90)) % 360;
@@ -131,8 +124,11 @@ function Cover({ track }: { track: Track | null }) {
     "--ax": `${20 + ((seed >> 3) % 60)}%`,
     "--ay": `${15 + ((seed >> 5) % 50)}%`,
   } as React.CSSProperties;
+  const classes = ["cover"];
+  if (track === null) classes.push("is-idle");
+  if (small) classes.push("is-small");
   return (
-    <div className={track === null ? "cover is-idle" : "cover"} style={style} aria-hidden="true">
+    <div className={classes.join(" ")} style={style} aria-hidden="true">
       <span className="cover-glyph">{track === null ? "♪" : initials(track.title)}</span>
     </div>
   );
@@ -151,15 +147,6 @@ function initials(title: string): string {
     .map((w) => Array.from(w.replace(/^[^\p{L}\p{N}]+/u, ""))[0] ?? "")
     .join("")
     .toUpperCase();
-}
-
-function Cell({ label, value, accent }: { label: string; value: string; accent?: boolean }) {
-  return (
-    <div className="meta-cell">
-      <span className="meta-key">{label}</span>
-      <span className={accent === true ? "meta-val is-accent" : "meta-val"}>{value}</span>
-    </div>
-  );
 }
 
 /**

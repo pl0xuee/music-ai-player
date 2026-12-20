@@ -246,7 +246,7 @@ export function Visualizer({ analyser, active, accent, bare = false, onKick }: P
         padX,
         innerW,
         // Shares a baseline with the .viz-tag in the opposite corner, which
-        // styles.css puts at top:14px on a 10px line.
+        // visualizer.css puts at top:14px on a 10px line.
         headBaseline: Math.round(Math.min(headH - 1, 24)),
         // Rounded so the graticule's centre line and a silent (flat) trace
         // land on exactly the same pixel row instead of 1 px apart.

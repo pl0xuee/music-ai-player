@@ -1,6 +1,6 @@
 [package]
 name = "music-ai-player"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2021"
 rust-version = "1.77.2"
 license = "MIT"
@@ -36,6 +36,13 @@ tauri-plugin-process = "2"
 # the desktop portal, and compiled with its tokio feature — which is exactly
 # why the obvious crate for this could not work here.
 zbus = "5"
+# `select` and `StreamExt::next` over zbus message streams, for following the
+# tray host in `desktop.rs`. Already in the tree through Tauri and zbus.
+futures-util = "0.3"
+# A second launch while the window is hidden in the tray must show that window,
+# not start a second player: two media servers, two YouTube workers and two
+# generator runs on one library.db, and an MPRIS name only one can hold.
+tauri-plugin-single-instance = "2"
 
 serde = { version = "1", features = ["derive"] }
 # yt-dlp reports each item as a one-line JSON object on stdout; see youtube.rs.

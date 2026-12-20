@@ -11,12 +11,12 @@ import {
   youtubeRetry,
   youtubeStatus,
 } from "../api";
-import type { DownloadJob, ImportReport, Playlist, YtTools } from "../types";
+import type { DownloadJob, ImportReport, JobPhase, Playlist, YtTools } from "../types";
 import { EMPTY_TOOLS, isSettled } from "../types";
 import { Picker } from "./Picker";
-
-/** Where the chosen download folder is remembered. */
-const DESTINATION_KEY = "music-ai-player.youtube.destination";
+import { saveDestination, useDestination } from "./SettingsPanel";
+import { useDrawer } from "./useDrawer";
+import { Icon } from "./icons";
 
 interface Props {
   open: boolean;
@@ -46,28 +46,23 @@ export function YouTubePanel(props: Props) {
   const [text, setText] = useState("");
   const [wholePlaylist, setWholePlaylist] = useState(false);
   // Remembered across restarts: somewhere to keep music is a decision made
-  // once, not every time the drawer opens.
-  const [destination, setDestinationState] = useState<string | null>(
-    () => window.localStorage.getItem(DESTINATION_KEY),
-  );
-  const setDestination = useCallback((dir: string | null): void => {
-    setDestinationState(dir);
-    if (dir === null) window.localStorage.removeItem(DESTINATION_KEY);
-    else window.localStorage.setItem(DESTINATION_KEY, dir);
-  }, []);
+  // once, not every time the drawer opens. Shared with Settings, which can set
+  // it too — see `useDestination`.
+  const destination = useDestination();
   /**
    * What is in the box, which is not the setting until it is committed.
    *
    * Kept separate so a half-typed path is never saved, and so Escape can put
-   * back what was there before.
+   * back what was there before. Follows the setting whenever that changes, so
+   * a folder chosen in Settings shows up here — and so committing the box on
+   * blur writes back what is really set, not a copy from when it mounted.
    */
-  const [draft, setDraft] = useState<string>(
-    () => window.localStorage.getItem(DESTINATION_KEY) ?? "",
-  );
+  const [draft, setDraft] = useState<string>(destination ?? "");
+  useEffect(() => setDraft(destination ?? ""), [destination]);
   const commitDraft = useCallback((): void => {
     const trimmed = draft.trim();
-    setDestination(trimmed === "" ? null : trimmed);
-  }, [draft, setDestination]);
+    saveDestination(trimmed === "" ? null : trimmed);
+  }, [draft]);
   const [report, setReport] = useState<ImportReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -98,6 +93,8 @@ export function YouTubePanel(props: Props) {
     return onDownloads(absorb);
   }, [absorb]);
 
+  const drawerRef = useDrawer(open, onClose);
+
   // Re-checked on every open so installing yt-dlp mid-session is noticed.
   useEffect(() => {
     if (!open) return;
@@ -113,8 +110,15 @@ export function YouTubePanel(props: Props) {
         setReport(next);
         // Keep whatever was rejected in the box so it can be fixed, and clear
         // the rest — retyping 30 good URLs to fix one typo is not a workflow.
-        const failed = next.lines.filter((line) => !line.accepted && line.jobId === null);
+        // A duplicate is not a rejection: the song is already held, nothing
+        // about the link needs fixing, and leaving it in the box only means
+        // the next Download reports it as already held all over again.
+        const failed = next.lines.filter((line) => !line.accepted && !line.duplicate);
         setText(failed.map((line) => line.input).join("\n"));
+        // A held song sent to a playlist is appended there and then, with no
+        // job — so the committed-row count `absorb` watches never moves, and
+        // without this the playlist would show its old contents.
+        if (next.duplicates > 0 && targetId !== null) onLibraryChangedRef.current();
       })
       .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
       .finally(() => setBusy(false));
@@ -131,6 +135,7 @@ export function YouTubePanel(props: Props) {
         aria-hidden="true"
       />
       <section
+        ref={drawerRef}
         className={open ? "genpanel is-open" : "genpanel"}
         aria-label="Add from YouTube"
         aria-hidden={!open}
@@ -138,7 +143,7 @@ export function YouTubePanel(props: Props) {
         <header className="gp-head">
           <span className="gp-title">Add from YouTube</span>
           <button type="button" className="gp-close" onClick={onClose} aria-label="Close">
-            ×
+            <Icon name="close" />
           </button>
         </header>
 
@@ -155,7 +160,7 @@ export function YouTubePanel(props: Props) {
             {tools.blocker !== null && <p className="gp-note is-warn">{tools.blocker}</p>}
 
             <div className="gp-row gp-dest">
-              <span className="dock-label">Save to</span>
+              <span className="gp-label">Save to</span>
               {/* Typed as well as browsed. The system folder chooser only lists
                   the XDG folders in its sidebar, and anything else — a NAS
                   mount, /mnt, an external disk — is several clicks down "Other
@@ -172,7 +177,12 @@ export function YouTubePanel(props: Props) {
                 onBlur={commitDraft}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") commitDraft();
-                  if (event.key === "Escape") setDraft(destination ?? "");
+                  // Escape first puts back an edited path, and only closes the
+                  // drawer once there is nothing left to undo.
+                  if (event.key === "Escape" && draft !== (destination ?? "")) {
+                    event.preventDefault();
+                    setDraft(destination ?? "");
+                  }
                 }}
                 aria-label="Folder to save downloads in"
               />
@@ -181,10 +191,7 @@ export function YouTubePanel(props: Props) {
                 className="btn is-small"
                 onClick={() => {
                   void pickSaveFolder(destination).then((chosen) => {
-                    if (chosen !== null) {
-                      setDestination(chosen);
-                      setDraft(chosen);
-                    }
+                    if (chosen !== null) saveDestination(chosen);
                   });
                 }}
               >
@@ -194,10 +201,7 @@ export function YouTubePanel(props: Props) {
                 <button
                   type="button"
                   className="btn is-small"
-                  onClick={() => {
-                    setDestination(null);
-                    setDraft("");
-                  }}
+                  onClick={() => saveDestination(null)}
                   title="Go back to the library’s own tracks folder"
                 >
                   Reset
@@ -218,6 +222,7 @@ export function YouTubePanel(props: Props) {
             <textarea
               className="input is-area"
               rows={5}
+              data-autofocus
               value={text}
               disabled={blocked}
               placeholder={"https://youtu.be/…\nhttps://www.youtube.com/watch?v=…\n…one per line"}
@@ -311,7 +316,9 @@ export function YouTubePanel(props: Props) {
 function Report({ report }: { report: ImportReport }) {
   const summary = [
     report.queued > 0 ? `${report.queued} queued` : null,
-    report.duplicates > 0 ? `${report.duplicates} already held` : null,
+    // The same words the per-line reasons use, so the summary and the lines
+    // under it are plainly talking about the same thing.
+    report.duplicates > 0 ? `${report.duplicates} already in the library` : null,
     report.rejected > 0 ? `${report.rejected} not a YouTube link` : null,
   ].filter((part): part is string => part !== null);
 
@@ -352,11 +359,11 @@ function JobRow({ job, onRetryError }: { job: DownloadJob; onRetryError: (why: s
             aria-label={`Cancel ${job.label}`}
             title="Cancel"
           >
-            ✕
+            <Icon name="close" />
           </button>
         ) : (
           <span className="dl-job-actions">
-            <span className="dl-job-phase">{job.phase}</span>
+            <span className="dl-job-phase">{PHASE_LABEL[job.phase]}</span>
             {retryable && (
               <button
                 type="button"
@@ -378,7 +385,7 @@ function JobRow({ job, onRetryError }: { job: DownloadJob; onRetryError: (why: s
       <div className="gp-bar">
         <div
           className={live ? "gp-bar-fill is-live" : "gp-bar-fill"}
-          style={{ width: `${running ? job.percent : job.phase === "done" ? 100 : 0}%` }}
+          style={{ width: `${barWidth(job)}%` }}
         />
       </div>
       <p className="dl-job-detail">
@@ -389,4 +396,30 @@ function JobRow({ job, onRetryError }: { job: DownloadJob; onRetryError: (why: s
       </p>
     </div>
   );
+}
+
+/**
+ * What each phase is called on screen.
+ *
+ * "skipped" is the backend's word for a song it found already held, which on
+ * its own reads like something went wrong; to the user it is the same good
+ * outcome as a finished download, just quicker.
+ */
+const PHASE_LABEL: Record<JobPhase, string> = {
+  queued: "Waiting",
+  running: "Downloading",
+  done: "Added",
+  skipped: "Already in library",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+/**
+ * A skipped job is drawn full, like a done one — the song is in the library
+ * either way. An empty bar beside full ones read as most of a playlist having
+ * failed when most of it was simply held already.
+ */
+function barWidth(job: DownloadJob): number {
+  if (job.phase === "running") return job.percent;
+  return job.phase === "done" || job.phase === "skipped" ? 100 : 0;
 }

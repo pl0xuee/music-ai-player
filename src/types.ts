@@ -170,6 +170,8 @@ export interface ImportLine {
   accepted: boolean;
   reason: string;
   jobId: number | null;
+  /** Already held or already queued — nothing to fix, unlike a rejection. */
+  duplicate: boolean;
 }
 
 export interface ImportReport {

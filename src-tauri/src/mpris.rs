@@ -75,12 +75,13 @@ struct Root<R: Runtime> {
 
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl<R: Runtime> Root<R> {
-    /// Bring the window back. The tray does the same thing.
+    /// Bring the window back, through the very path the tray uses.
+    ///
+    /// Not a bare `show()` + `set_focus()`: that does nothing visible for a
+    /// window that is minimized rather than hidden, and it skips the visibility
+    /// event, so a frontend listening for it would still think it was hidden.
     fn raise(&self) {
-        if let Some(window) = self.app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
+        crate::desktop::reveal(&self.app);
     }
 
     fn quit(&self) {
@@ -337,20 +338,60 @@ pub fn attach<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+/// Which property-changed signals a new report actually warrants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Changes {
+    status: bool,
+    metadata: bool,
+}
+
+impl Changes {
+    /// Compare against exactly the inputs each property is computed from.
+    ///
+    /// Position is deliberately absent. The spec has clients read it on demand
+    /// (and announces jumps through `Seeked`, which this player never makes from
+    /// the desktop's side), so the once-a-second report that keeps it honest
+    /// must not also tell every listener the track changed. Clients that do act
+    /// on a `Metadata` change — notification daemons, scrobblers, `playerctl
+    /// --follow`, panel applets refetching cover art — would otherwise re-announce
+    /// the same song every second, and a scrobbler can count it twice.
+    fn between(old: &NowPlaying, new: &NowPlaying) -> Self {
+        Self {
+            status: old.playing != new.playing
+                || old.title.is_empty() != new.title.is_empty(),
+            metadata: old.id != new.id
+                || old.title != new.title
+                || old.artist != new.artist
+                // Duration is often learned a beat after the track starts.
+                || old.duration.to_bits() != new.duration.to_bits(),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.status || self.metadata
+    }
+}
+
 /// Push the current track and playback state to the desktop.
 ///
 /// Called on every track change and play/pause, and once a second while playing
 /// so the position stays honest. The property-changed signals are what make a
-/// panel applet update without polling.
+/// panel applet update without polling, so they are sent only for the
+/// properties that really changed — see [`Changes::between`].
 #[tauri::command]
 pub fn mpris_now_playing<R: Runtime>(
     app: AppHandle<R>,
     mpris: State<'_, Mpris>,
     now: NowPlaying,
 ) {
-    {
+    let changes = {
         let mut guard = mpris.state.lock().unwrap_or_else(|e| e.into_inner());
+        let changes = Changes::between(&guard, &now);
         *guard = now;
+        changes
+    };
+    if !changes.any() {
+        return;
     }
     let Some(connection) = mpris
         .connection
@@ -376,8 +417,58 @@ pub fn mpris_now_playing<R: Runtime>(
         let emitter = SignalEmitter::new(&connection, &path).ok();
         if let Some(emitter) = emitter {
             let player = iface.get().await;
-            let _ = player.playback_status_changed(&emitter).await;
-            let _ = player.metadata_changed(&emitter).await;
+            if changes.status {
+                let _ = player.playback_status_changed(&emitter).await;
+            }
+            if changes.metadata {
+                let _ = player.metadata_changed(&emitter).await;
+            }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: i64, playing: bool, position: f64) -> NowPlaying {
+        NowPlaying {
+            title: format!("song {id}"),
+            artist: "someone".into(),
+            playing,
+            position,
+            duration: 240.0,
+            id,
+        }
+    }
+
+    #[test]
+    fn position_ticks_signal_nothing() {
+        let a = track(1, true, 10.0);
+        let b = track(1, true, 11.0);
+        assert!(!Changes::between(&a, &b).any());
+    }
+
+    #[test]
+    fn pause_is_status_only() {
+        let a = track(1, true, 10.0);
+        let b = track(1, false, 10.0);
+        assert_eq!(Changes::between(&a, &b), Changes { status: true, metadata: false });
+    }
+
+    #[test]
+    fn new_track_is_metadata_only_when_still_playing() {
+        let a = track(1, true, 200.0);
+        let b = track(2, true, 0.0);
+        assert_eq!(Changes::between(&a, &b), Changes { status: false, metadata: true });
+    }
+
+    #[test]
+    fn first_report_after_nothing_signals_both() {
+        let b = track(1, true, 0.0);
+        assert_eq!(
+            Changes::between(&NowPlaying::default(), &b),
+            Changes { status: true, metadata: true }
+        );
+    }
 }

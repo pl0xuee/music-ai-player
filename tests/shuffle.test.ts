@@ -179,3 +179,34 @@ test("tracks let back in by a filter join the cycle in progress", () => {
     restore();
   }
 });
+
+test("unmark puts an unheard draw back into the cycle", () => {
+  const bag = new ShuffleBag();
+  bag.setLibrary(Array.from({ length: 5 }, (_, i) => makeTrack(i + 1)));
+  const drawn = bag.next(null);
+  assert.ok(drawn !== null);
+  assert.equal(bag.remaining, 4);
+
+  bag.unmark(drawn.id);
+  assert.equal(bag.remaining, 5);
+  // Unmarking twice must not put it in twice.
+  bag.unmark(drawn.id);
+  assert.equal(bag.remaining, 5);
+});
+
+test("unmark leaves a draw from a genre since filtered out to rejoin later", () => {
+  const bag = new ShuffleBag();
+  bag.setLibrary([
+    makeTrack(1, { genre: "techno" }),
+    makeTrack(2, { genre: "ambient" }),
+    makeTrack(3, { genre: "ambient" }),
+  ]);
+  bag.setGenre("techno");
+  const drawn = bag.next(null);
+  assert.equal(drawn?.id, 1);
+  bag.setGenre("ambient");
+  bag.unmark(1);
+  assert.equal(bag.remaining, 2, "not eligible now, so not in this bag");
+  bag.setGenre("all");
+  assert.equal(bag.remaining, 3, "but back as soon as the filter lets it in");
+});

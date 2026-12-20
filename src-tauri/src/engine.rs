@@ -321,6 +321,9 @@ pub struct Paths {
     pub start_script: PathBuf,
     pub generator: PathBuf,
     pub python: PathBuf,
+    /// True when `MUSIC_AI_ENGINE` chose `engine_dir`, so a blocker can say
+    /// the override is wrong rather than suggest setting it.
+    pub from_env: bool,
 }
 
 impl Paths {
@@ -330,6 +333,7 @@ impl Paths {
     fn discover() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
+        let from_env = std::env::var_os(ENGINE_ENV).is_some();
         let engine_dir = std::env::var_os(ENGINE_ENV)
             .map(PathBuf::from)
             .or_else(|| {
@@ -354,6 +358,7 @@ impl Paths {
                 .join("python"),
             engine_dir,
             project_root,
+            from_env,
         }
     }
 
@@ -361,10 +366,24 @@ impl Paths {
     /// every status poll so plugging the venv in is noticed without a restart.
     fn blocker(&self) -> Option<String> {
         if !self.generator.is_file() {
-            return Some(format!(
-                "generator not found at {} — the player works, generation does not.",
-                self.generator.display()
-            ));
+            // An installed build launched from the app menu runs from $HOME, so
+            // the walk up from the working directory never finds a checkout.
+            // The env var is the only way to point it at one, and nothing else
+            // on screen would ever mention it.
+            return Some(if self.from_env {
+                format!(
+                    "{ENGINE_ENV} points to {}, which has no generate.py — set it to the \
+                     engine/ directory itself and restart. The player works, generation does not.",
+                    self.engine_dir.display()
+                )
+            } else {
+                format!(
+                    "generator not found at {} — the player works, generation does not. \
+                     Set {ENGINE_ENV} to your engine/ directory (the one containing \
+                     generate.py) and restart.",
+                    self.generator.display()
+                )
+            });
         }
         if !self.python.is_file() {
             return Some(format!(
@@ -445,6 +464,10 @@ fn parse_hms(token: &str) -> Option<u64> {
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Working,
+    /// Rendered; downloading and mastering the result. The one stretch where an
+    /// interrupt is honoured only after the step finishes — see
+    /// [`Engine::cancel_generation`].
+    Saving,
     Ok,
     Failed,
 }
@@ -502,6 +525,8 @@ fn parse_step(line: &str) -> Option<Step> {
         Outcome::Ok
     } else if tail.contains("failed") {
         Outcome::Failed
+    } else if tail.starts_with("saving") {
+        Outcome::Saving
     } else {
         Outcome::Working
     };
@@ -541,7 +566,59 @@ pub struct Inner {
     /// Bumped per run so a late line from a finished run cannot clobber a newer
     /// one's progress.
     run_seq: AtomicU64,
+    /// What the run said that the progress snapshot has no field for, kept for
+    /// `finish_run` and the cancel path. Reset per run, behind the same seq
+    /// check as the progress itself.
+    notes: Mutex<RunNotes>,
     api_addr: SocketAddr,
+}
+
+/// Facts about the current run that only matter to how it is ended.
+#[derive(Debug, Default)]
+struct RunNotes {
+    /// The generator's own `[error] …` line from stderr, which is where
+    /// `die()` writes. Without it a failure reports the last *stdout* line —
+    /// "starting generator…" or a row of the genre tally — as its reason.
+    error: Option<String>,
+    /// `==> Engine stopped responding — progress saved`: exit status 1, but a
+    /// resumable pause rather than a failure, and the fix is not in this app.
+    engine_lost: bool,
+    /// The in-flight prompt rendered and its audio is being downloaded and
+    /// mastered.
+    saving: bool,
+}
+
+/// Grace after SIGINT before the generator group is killed.
+///
+/// The generator notices the interrupt at its next 3 s poll of the task API,
+/// so this is generous for the common case.
+const CANCEL_GRACE: Duration = Duration::from_secs(20);
+
+/// The longer grace while the generator reports it is saving a finished render.
+///
+/// That step does not check the interrupt flag — it runs to the end, so the
+/// render the GPU already paid for is kept — and each file may take up to the
+/// generator's own 300 s download plus 300 s mastering timeouts. Killing it at
+/// 20 s would lose the track and strand a half-written `*.mastering.mp3` in
+/// the tracks folder. The cap is the backstop for a generator that hangs.
+const CANCEL_SAVING_GRACE: Duration = Duration::from_secs(15 * 60);
+
+/// The failure message for a run that exited non-zero, most specific first.
+fn failure_message(code: i32, notes: &RunNotes, last_line: &str) -> String {
+    if notes.engine_lost {
+        "The engine stopped responding — progress saved. Restart the engine, then Resume."
+            .into()
+    } else if let Some(error) = &notes.error {
+        format!("Generator failed: {error}")
+    } else {
+        format!("Generator exited with status {code}. Last line: {last_line}")
+    }
+}
+
+/// The text of a `die()` line, or `None` if this stderr line is something else.
+fn error_text(line: &str) -> Option<&str> {
+    let text = line.trim().strip_prefix("[error]")?.trim();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Handle to the engine supervisor. Cloneable so worker threads and the
@@ -598,6 +675,7 @@ impl Engine {
             progress: Mutex::new(GenerationProgress::default()),
             cancelling: AtomicBool::new(false),
             run_seq: AtomicU64::new(0),
+            notes: Mutex::new(RunNotes::default()),
             api_addr,
         }))
     }
@@ -803,6 +881,7 @@ impl Engine {
 
         let seq = self.run_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.cancelling.store(false, Ordering::SeqCst);
+        *self.notes.lock().unwrap_or_else(|e| e.into_inner()) = RunNotes::default();
 
         let mut cmd = crate::proc::external(&self.paths.python);
         cmd.current_dir(&self.paths.project_root)
@@ -859,16 +938,36 @@ impl Engine {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = initial.clone();
         let _ = app.emit(EV_GENERATION, &initial);
 
+        // Signalled when the stderr pump reaches EOF, so `finish_run` reads the
+        // error line `die()` wrote just before exiting rather than racing it.
+        let (stderr_done, stderr_drained) = std::sync::mpsc::channel::<()>();
         if let Some(stderr) = stderr {
             let app = app.clone();
+            let engine = self.clone();
             thread::spawn(move || {
                 pump(stderr, |raw| {
                     let line = strip_ansi(&raw).trim_end().to_string();
-                    if !line.trim().is_empty() {
-                        let _ = app.emit(EV_GENERATION_LOG, LogLine { line, stderr: true });
+                    if line.trim().is_empty() {
+                        return;
                     }
+                    if let Some(text) = error_text(&line) {
+                        if seq == engine.run_seq.load(Ordering::SeqCst) {
+                            // The first one: `die()`'s own line, not the hint
+                            // lines it prints underneath.
+                            engine
+                                .notes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .error
+                                .get_or_insert_with(|| text.to_string());
+                        }
+                    }
+                    let _ = app.emit(EV_GENERATION_LOG, LogLine { line, stderr: true });
                 });
+                let _ = stderr_done.send(());
             });
+        } else {
+            drop(stderr_done);
         }
 
         let engine = self.clone();
@@ -879,6 +978,9 @@ impl Engine {
                 let app = app.clone();
                 pump(stdout, |raw| engine.absorb_line(&app, seq, started, &raw));
             }
+            // Bounded: a grandchild that inherited stderr could hold it open,
+            // and that must not stop the run from being reported as over.
+            let _ = stderr_drained.recv_timeout(Duration::from_secs(2));
             engine.finish_run(&app, seq, started);
         });
 
@@ -904,8 +1006,13 @@ impl Engine {
         if let Some(total) = parse_announced_total(line.trim()) {
             guard.total = guard.total.max(total);
         }
+        if line.trim().starts_with("==> Engine stopped responding") {
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).engine_lost = true;
+        }
 
         if let Some(step) = parse_step(&line) {
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).saving =
+                step.outcome == Outcome::Saving;
             guard.total = step.total;
             if guard.phase == RunPhase::Planning {
                 guard.phase = RunPhase::Running;
@@ -915,7 +1022,7 @@ impl Engine {
             }
             guard.bpm = step.bpm;
             match step.outcome {
-                Outcome::Working => {
+                Outcome::Working | Outcome::Saving => {
                     // `[3/10] … submitting…` — three are done, the fourth is in
                     // flight; report the completed count.
                     guard.current = step.current.saturating_sub(1);
@@ -929,13 +1036,7 @@ impl Engine {
                     guard.failed += 1;
                 }
             }
-            guard.eta_seconds = step.eta.or_else(|| {
-                // The generator only prints an ETA on success; extrapolate for
-                // the rest so the readout never blanks mid-run.
-                let done = guard.current.max(1) as u64;
-                let remaining = guard.total.saturating_sub(guard.current) as u64;
-                (remaining > 0).then(|| guard.elapsed_seconds * remaining / done)
-            });
+            guard.eta_seconds = step.eta.or_else(|| extrapolate_eta(&guard));
         }
 
         let snapshot = guard.clone();
@@ -973,8 +1074,9 @@ impl Engine {
             ));
         } else {
             guard.phase = RunPhase::Failed;
+            let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
             guard.message = Some(match code {
-                Some(c) => format!("Generator exited with status {c}. Last line: {}", guard.line),
+                Some(c) => failure_message(c, &notes, &guard.line),
                 None => "Generator was terminated.".into(),
             });
         }
@@ -991,19 +1093,57 @@ impl Engine {
         {
             let mut guard = self.progress.lock().unwrap_or_else(|e| e.into_inner());
             guard.phase = RunPhase::Cancelling;
-            guard.line = "interrupt sent — finishing the current track safely…".into();
+            // Say what actually happens. A prompt still rendering is abandoned
+            // at the generator's next poll — its row goes back to pending, and
+            // the server finishes a render nobody collects. Only a render that
+            // has already finished is saved before the generator stops.
+            guard.line = if self.notes.lock().unwrap_or_else(|e| e.into_inner()).saving {
+                "interrupt sent — saving the track that just finished, then stopping…".into()
+            } else {
+                "interrupt sent — the in-flight prompt is abandoned and stays pending for Resume"
+                    .into()
+            };
             let snapshot = guard.clone();
             drop(guard);
             let _ = app.emit(EV_GENERATION, &snapshot);
         }
 
         // SIGINT is what makes a run resumable: the generator's handler returns
-        // the in-flight row to `pending` and unwinds. It polls the task API
-        // every 3 s, so 20 s is generous; after that we stop being polite.
+        // the in-flight row to `pending` and unwinds. Sent exactly once — a
+        // second SIGINT is the generator's "force quit", which is the very
+        // thing the longer saving grace exists to avoid.
+        let Some(pgid) = self.run_pgid() else {
+            return;
+        };
         let engine = self.clone();
         thread::spawn(move || {
-            terminate(&engine.run, proc::SIGINT, Duration::from_secs(20));
+            proc::signal_group(pgid, proc::SIGINT);
+            let sent = Instant::now();
+            loop {
+                if engine.run_pgid() != Some(pgid) {
+                    // Exited (or reaped and replaced by a newer run, which this
+                    // cancel has no claim on).
+                    return;
+                }
+                let saving = engine.notes.lock().unwrap_or_else(|e| e.into_inner()).saving;
+                let grace = if saving { CANCEL_SAVING_GRACE } else { CANCEL_GRACE };
+                if sent.elapsed() >= grace {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            // After that we stop being polite. Restricted to this run's group,
+            // so a run started since cannot be the one killed.
+            crate::proc::terminate_group(&engine.run, Some(pgid), proc::SIGKILL, Duration::ZERO);
         });
+    }
+
+    fn run_pgid(&self) -> Option<i32> {
+        self.run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.pgid)
     }
 
     /// Kill both children. Called on app exit; must not block for long.
@@ -1014,6 +1154,22 @@ impl Engine {
         terminate(&self.run, proc::SIGINT, Duration::from_secs(3));
         terminate(&self.server, proc::SIGTERM, Duration::from_secs(3));
     }
+}
+
+/// The ETA when the generator printed none: mean time per finished prompt so
+/// far, times the prompts left.
+///
+/// `None` until one prompt has finished. Before that the only time on the clock
+/// is planning — a second or two — and extrapolating from it promised
+/// "ETA 20s" for a ten-track run, then held that figure through the whole
+/// first render, which takes minutes. Unknown is the honest answer.
+fn extrapolate_eta(progress: &GenerationProgress) -> Option<u64> {
+    let finished = progress.ok + progress.failed;
+    if finished == 0 || progress.current == 0 {
+        return None;
+    }
+    let remaining = progress.total.saturating_sub(progress.current) as u64;
+    (remaining > 0).then(|| progress.elapsed_seconds * remaining / progress.current as u64)
 }
 
 fn human_duration(seconds: u64) -> String {
@@ -1172,6 +1328,70 @@ mood = ["bleak"]
     }
 
     #[test]
+    fn parses_a_step_that_is_saving() {
+        let step = parse_step("[3/10] dark techno       124bpm  saving…").expect("step");
+        assert_eq!(step.outcome, Outcome::Saving);
+        assert_eq!(step.current, 3);
+    }
+
+    #[test]
+    fn no_eta_is_guessed_from_planning_time_alone() {
+        let first = GenerationProgress {
+            total: 10,
+            current: 0,
+            elapsed_seconds: 2,
+            ..GenerationProgress::default()
+        };
+        assert_eq!(extrapolate_eta(&first), None);
+
+        let later = GenerationProgress {
+            total: 10,
+            current: 2,
+            ok: 1,
+            failed: 1,
+            elapsed_seconds: 200,
+            ..GenerationProgress::default()
+        };
+        assert_eq!(extrapolate_eta(&later), Some(800));
+    }
+
+    #[test]
+    fn a_failure_names_its_real_reason() {
+        let mut notes = RunNotes::default();
+        assert_eq!(
+            failure_message(1, &notes, "cyberpunk techno   42"),
+            "Generator exited with status 1. Last line: cyberpunk techno   42"
+        );
+
+        notes.error = error_text("[error] unknown genre(s): polka").map(str::to_string);
+        assert_eq!(failure_message(1, &notes, "x"), "Generator failed: unknown genre(s): polka");
+        assert_eq!(error_text("  Start it first:  ./engine/start-api.sh"), None);
+
+        // Engine loss outranks everything: it is resumable, and says how.
+        notes.engine_lost = true;
+        assert!(failure_message(1, &notes, "x").contains("Resume"));
+    }
+
+    #[test]
+    fn a_missing_generator_points_at_the_override() {
+        let root = std::env::temp_dir().join("music-ai-no-engine-here");
+        let mut paths = Paths {
+            project_root: root.clone(),
+            engine_dir: root.join("engine"),
+            start_script: root.join("engine/start-api.sh"),
+            generator: root.join("engine/generate.py"),
+            python: root.join("engine/python"),
+            from_env: false,
+        };
+        let guessed = paths.blocker().expect("blocker");
+        assert!(guessed.contains(&format!("Set {ENGINE_ENV}")), "{guessed}");
+
+        paths.from_env = true;
+        let wrong = paths.blocker().expect("blocker");
+        assert!(wrong.contains(&format!("{ENGINE_ENV} points to")), "{wrong}");
+    }
+
+    #[test]
     fn parses_durations() {
         assert_eq!(parse_hms("54s"), Some(54));
         assert_eq!(parse_hms("6m12s"), Some(372));
@@ -1301,6 +1521,7 @@ sys.exit(0)
             generator: engine_dir.join("generate.py"),
             python: engine_dir.join("ACE-Step-1.5/venv_rocm/bin/python"),
             engine_dir,
+            from_env: false,
         };
         FakeEngine { root, paths, addr }
     }

@@ -15,6 +15,14 @@ use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 fn main() {
     let app = tauri::Builder::default()
+        // First, so a second launch is turned away before it builds anything of
+        // its own. The app is meant to live hidden in the tray, which makes
+        // "click the launcher again" the normal way back to it; that must show
+        // the running window, not start a second player beside it with its own
+        // engine, download worker and media keys on the same library.db.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            desktop::reveal(app);
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // Only for the folder picker behind "Add local files". Dragging audio
         // onto the window goes through the webview's own drag-drop event and
@@ -86,8 +94,10 @@ fn main() {
             app.manage(eng);
 
             if let Err(err) = desktop::build_tray(&handle) {
-                // A session with no StatusNotifierItem host (bare WM, no tray)
-                // must not stop the player from opening.
+                // A tray that cannot be built must not stop the player from
+                // opening. (A session with no StatusNotifierItem host usually
+                // builds fine and simply shows nothing; desktop.rs watches the
+                // bus for that case so close-to-tray stays off there.)
                 eprintln!("tray unavailable: {err}");
             }
 
@@ -114,8 +124,9 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 // Close hides to the tray; only the tray's Quit really exits.
-                // On a session with no tray it closes for real, because there
-                // would be nothing left to click to bring the window back.
+                // On a session with no tray — or a tray icon built with no host
+                // to draw it — it closes for real, because there would be
+                // nothing left to click to bring the window back.
                 if desktop::should_hide_on_close() {
                     api.prevent_close();
                     let _ = window.hide();

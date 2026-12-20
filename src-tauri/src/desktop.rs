@@ -41,9 +41,22 @@ const MENU_QUIT: &str = "tray-quit";
 /// exit" apart from "user clicked the X".
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
-/// Set once the tray icon really exists. Without it, hiding on close would trap
-/// the app with no window and no menu to bring it back.
+/// Set once the tray icon has been built. Without it, hiding on close would
+/// trap the app with no window and no menu to bring it back.
+///
+/// Necessary but not sufficient on Linux: libappindicator builds the indicator
+/// happily with nothing on the bus to display it, so a successful build says
+/// nothing about whether an icon is on screen. That is [`TRAY_HOST`]'s job.
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether something is actually there to show the tray icon.
+///
+/// On Linux this tracks the StatusNotifier host, live — see
+/// [`watch_tray_host`]. It starts false, so a close in the instant before the
+/// first answer exits rather than hides: the wrong guess in that direction
+/// costs a relaunch, the other one costs an invisible app holding the GPU.
+/// Elsewhere the platform tray is always present once the icon is built.
+static TRAY_HOST: AtomicBool = AtomicBool::new(!cfg!(target_os = "linux"));
 
 // ---------------------------------------------------------------------------
 // Window helpers
@@ -53,7 +66,11 @@ fn main_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
     app.get_webview_window(MAIN_WINDOW)
 }
 
-fn reveal<R: Runtime>(app: &AppHandle<R>) {
+/// Bring the window back from hidden *or* minimized, and say so.
+///
+/// The one way every surface — tray, MPRIS `Raise`, a second launch — restores
+/// the window, so none of them can forget the unminimize or the event.
+pub(crate) fn reveal<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = main_window(app) {
         let _ = window.show();
         let _ = window.unminimize();
@@ -85,7 +102,9 @@ fn toggle_window<R: Runtime>(app: &AppHandle<R>) {
 /// False once Quit has been chosen, and false on a session with no tray, where
 /// hiding would leave the user with nothing to click.
 pub fn should_hide_on_close() -> bool {
-    TRAY_READY.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)
+    TRAY_READY.load(Ordering::SeqCst)
+        && TRAY_HOST.load(Ordering::SeqCst)
+        && !QUITTING.load(Ordering::SeqCst)
 }
 
 fn quit<R: Runtime>(app: &AppHandle<R>) {
@@ -139,7 +158,113 @@ pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     }
     builder.build(app)?;
     TRAY_READY.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    watch_tray_host(app);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Is anyone showing the tray? (Linux)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+const SNI_WATCHER: &str = "org.kde.StatusNotifierWatcher";
+#[cfg(target_os = "linux")]
+const SNI_WATCHER_PATH: &str = "/StatusNotifierWatcher";
+
+/// Keep [`TRAY_HOST`] in step with the session's StatusNotifier host.
+///
+/// Stock GNOME without the AppIndicator extension, and bare compositors, have
+/// no `org.kde.StatusNotifierWatcher` at all; a watcher can also exist with no
+/// host registered on it. In both cases the icon is built and never drawn, and
+/// close-to-tray would make the window vanish for good. So the answer is read
+/// from the bus, and re-read whenever the watcher comes or goes or a host
+/// registers or unregisters — a panel restarting, or the extension being
+/// switched on after launch, is noticed without a restart.
+///
+/// An XEmbed-only tray (libappindicator's fallback when there is no watcher)
+/// reads as "no host" here. That errs the safe way: close exits, as it would
+/// with no tray at all.
+///
+/// Served on Tauri's tokio runtime for the same reason as `mpris.rs`: zbus is
+/// compiled for tokio here, and its futures only progress when tokio polls them.
+#[cfg(target_os = "linux")]
+fn watch_tray_host<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = follow_tray_host(&app).await {
+            // Without a session bus there is no StatusNotifier tray either, so
+            // the flag stays false and close exits — the right outcome.
+            eprintln!("tray host unknown, close will exit: {err}");
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+async fn follow_tray_host<R: Runtime>(app: &AppHandle<R>) -> zbus::Result<()> {
+    use futures_util::StreamExt;
+    use zbus::message::Type;
+    use zbus::{MatchRule, MessageStream};
+
+    let conn = zbus::Connection::session().await?;
+
+    // Subscribe before the first look, so a change landing between the two is
+    // still seen.
+    let owner_rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .add_arg(SNI_WATCHER)?
+        .build();
+    let host_rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .interface(SNI_WATCHER)?
+        .path(SNI_WATCHER_PATH)?
+        .build();
+    let owner = MessageStream::for_match_rule(owner_rule, &conn, None).await?;
+    let host = MessageStream::for_match_rule(host_rule, &conn, None).await?;
+    let mut changes = futures_util::stream::select(owner, host);
+
+    loop {
+        let present = tray_host_present(&conn).await;
+        let was = TRAY_HOST.swap(present, Ordering::SeqCst);
+        if was && !present {
+            // The tray went away under a hidden window — a panel crash, the
+            // extension switched off. Nothing is left to click, so bring the
+            // window back rather than leave it running invisibly.
+            let hidden = main_window(app)
+                .and_then(|w| w.is_visible().ok())
+                .is_some_and(|visible| !visible);
+            if hidden {
+                reveal(app);
+            }
+        }
+        if changes.next().await.is_none() {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn tray_host_present(conn: &zbus::Connection) -> bool {
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(conn).await else {
+        return false;
+    };
+    let Ok(name) = zbus::names::BusName::try_from(SNI_WATCHER) else {
+        return false;
+    };
+    if !dbus.name_has_owner(name).await.unwrap_or(false) {
+        return false;
+    }
+    // A watcher with no host is a registry nobody reads. The property is part
+    // of the spec; a watcher that cannot answer it is taken at its word that
+    // it exists, since that is all the evidence there is.
+    let registered = async {
+        let proxy = zbus::Proxy::new(conn, SNI_WATCHER, SNI_WATCHER_PATH, SNI_WATCHER).await?;
+        proxy.get_property::<bool>("IsStatusNotifierHostRegistered").await
+    };
+    registered.await.unwrap_or(true)
 }
 
 fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {

@@ -1,4 +1,15 @@
+import type { PanelView } from "./PanelTabs";
+import type { Playlist } from "../types";
+import { Icon } from "./icons";
+
 interface Props {
+  view: PanelView;
+  onView: (view: PanelView) => void;
+  trackCount: number;
+  playlists: Playlist[];
+  /** The playlist open in the main area, if the playlists view is showing one. */
+  playlistId: number | null;
+  onSelectPlaylist: (id: number | null) => void;
   onAddLocal: () => void;
   onImport: () => void;
   onGenerate: () => void;
@@ -9,19 +20,36 @@ interface Props {
   bagRemaining: number;
   bagSize: number;
   onSettings: () => void;
+  /**
+   * Which drawer is showing. Each button toggles its drawer, so without these
+   * the sidebar cannot say which press would close something rather than open it.
+   */
+  localOpen: boolean;
+  importOpen: boolean;
+  generatorOpen: boolean;
+  settingsOpen: boolean;
+}
+
+function navClass(on: boolean): string {
+  return on ? "nav-item is-on" : "nav-item";
 }
 
 /**
- * The left rail: the three ways the library grows, and how much of it is left
- * to hear.
+ * The sidebar: where to look, and the three ways the library grows.
  *
  * All three sources land in the same table and play through the same decks, so
- * they sit together rather than being scattered through the interface. Each
- * shows a dot while its work is running, because all three keep going with
- * their drawer shut and the window in the tray.
+ * they sit together under one heading. Each shows its own activity while it
+ * runs, because all three keep going with their drawer shut and the window in
+ * the tray.
  */
 export function Rail(props: Props) {
   const {
+    view,
+    onView,
+    trackCount,
+    playlists,
+    playlistId,
+    onSelectPlaylist,
     onAddLocal,
     onImport,
     onGenerate,
@@ -31,86 +59,150 @@ export function Rail(props: Props) {
     bagRemaining,
     bagSize,
     onSettings,
+    localOpen,
+    importOpen,
+    generatorOpen,
+    settingsOpen,
   } = props;
 
   return (
-    <nav className="rail" aria-label="Sources">
-      <div className="mark" aria-hidden="true">
-        M
+    <nav className="rail" aria-label="Sidebar">
+      <div className="brand">
+        <span className="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <path d="M5 16V8M9 19V5M13 15V9M17 18V6M21 14v-4" />
+          </svg>
+        </span>
+        <span className="brand-name">Music AI Player</span>
       </div>
 
-      <button
-        type="button"
-        className={scanning ? "rail-btn is-live" : "rail-btn"}
-        onClick={onAddLocal}
-        title="Add music already on this machine"
-      >
-        {scanning && <span className="rail-dot" aria-hidden="true" />}
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2.5h7A1.5 1.5 0 0 1 19 10v7.5A1.5 1.5 0 0 1 17.5 19h-13A1.5 1.5 0 0 1 3 17.5Z" />
-          <path d="M14 11v4.2" />
-          <circle cx="12.4" cy="15.6" r="1.5" />
-        </svg>
-        Files
-      </button>
+      <div className="nav-group">
+        <button
+          type="button"
+          className={navClass(view === "library")}
+          onClick={() => onView("library")}
+          aria-current={view === "library" ? "page" : undefined}
+        >
+          <Icon name="library" />
+          <span className="nav-label">Library</span>
+          <span className="nav-count">{trackCount}</span>
+        </button>
+        <button
+          type="button"
+          className={navClass(view === "playlists" && playlistId === null)}
+          onClick={() => {
+            onSelectPlaylist(null);
+            onView("playlists");
+          }}
+          aria-current={view === "playlists" && playlistId === null ? "page" : undefined}
+        >
+          <Icon name="playlist" />
+          <span className="nav-label">Playlists</span>
+          <span className="nav-count">{playlists.length}</span>
+        </button>
+      </div>
 
-      <button
-        type="button"
-        className={downloading > 0 ? "rail-btn is-live" : "rail-btn"}
-        onClick={onImport}
-        title="Paste YouTube links"
-      >
-        {downloading > 0 && <span className="rail-dot" aria-hidden="true" />}
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M12 4v11" />
-          <path d="M8 11.5 12 15.5 16 11.5" />
-          <path d="M5 19h14" />
-        </svg>
-        {downloading > 0 ? `${downloading} left` : "Import"}
-      </button>
+      {playlists.length > 0 && (
+        <div className="nav-group is-scroll">
+          {playlists.map((playlist) => {
+            const on = view === "playlists" && playlistId === playlist.id;
+            return (
+              <button
+                key={playlist.id}
+                type="button"
+                className={on ? "nav-item is-sub is-on" : "nav-item is-sub"}
+                onClick={() => {
+                  onSelectPlaylist(playlist.id);
+                  onView("playlists");
+                }}
+                aria-current={on ? "page" : undefined}
+                title={playlist.name}
+              >
+                <span className="nav-label">{playlist.name}</span>
+                <span className="nav-count">{playlist.itemCount}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
-      <button
-        type="button"
-        className={generating ? "rail-btn is-live" : "rail-btn"}
-        onClick={onGenerate}
-        title="Render new tracks on the GPU"
-      >
-        {generating && <span className="rail-dot" aria-hidden="true" />}
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M12 4.5 13.7 9l4.5 1.7-4.5 1.7L12 17l-1.7-4.6L5.8 10.7 10.3 9Z" />
-          <path d="M18 16.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7Z" />
-        </svg>
-        Generate
-      </button>
+      <div className="nav-group">
+        <span className="nav-heading">Add music</span>
+        <button
+          type="button"
+          className={navClass(localOpen)}
+          onClick={onAddLocal}
+          aria-expanded={localOpen}
+          title="Add music already on this machine"
+        >
+          <Icon name="folder" />
+          <span className="nav-label">From a folder</span>
+          {scanning && <span className="nav-busy" title="Scanning folders" />}
+        </button>
+        <button
+          type="button"
+          className={navClass(importOpen)}
+          onClick={onImport}
+          aria-expanded={importOpen}
+          title="Paste YouTube links"
+        >
+          <Icon name="download" />
+          <span className="nav-label">From YouTube</span>
+          {downloading > 0 && (
+            <span className="nav-busy" title={`${downloading} downloading or waiting`}>
+              {downloading}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={navClass(generatorOpen)}
+          onClick={onGenerate}
+          aria-expanded={generatorOpen}
+          title="Render new tracks on the GPU"
+        >
+          <Icon name="sparkle" />
+          <span className="nav-label">Generate</span>
+          {generating && <span className="nav-busy" title="Generating" />}
+        </button>
+      </div>
 
       <div className="rail-spacer" />
 
-      <button type="button" className="rail-btn" onClick={onSettings} title="Settings">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="12" cy="12" r="3.1" />
-          <path d="M19.4 14.5a1.6 1.6 0 0 0 .32 1.77l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.6 1.6 0 0 0-1.77-.32 1.6 1.6 0 0 0-1 1.47V21a2 2 0 0 1-4 0v-.1a1.6 1.6 0 0 0-1.05-1.47 1.6 1.6 0 0 0-1.77.32l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.6 1.6 0 0 0 .32-1.77 1.6 1.6 0 0 0-1.47-1H3a2 2 0 0 1 0-4h.1a1.6 1.6 0 0 0 1.47-1.05 1.6 1.6 0 0 0-.32-1.77l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.6 1.6 0 0 0 1.77.32H9a1.6 1.6 0 0 0 1-1.47V3a2 2 0 0 1 4 0v.1a1.6 1.6 0 0 0 1 1.47 1.6 1.6 0 0 0 1.77-.32l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.6 1.6 0 0 0-.32 1.77V9a1.6 1.6 0 0 0 1.47 1H21a2 2 0 0 1 0 4h-.1a1.6 1.6 0 0 0-1.47 1Z" />
-        </svg>
-        Settings
-      </button>
-
-      {/* The shuffle bag. It empties as the library is played through and only
-          refills once everything has had a turn, so this is a real reading of
-          how much is left to hear rather than a decoration. */}
-      {bagSize > 0 && (
-        <div
-          className="bag"
-          title={`${bagRemaining} of ${bagSize} still to play before anything repeats`}
-        >
-          <span className="bag-key">Bag</span>
-          <div className="bag-tube">
-            <div
-              className="bag-fill"
-              style={{ height: `${Math.round((bagRemaining / bagSize) * 100)}%` }}
-            />
+      <div className="nav-group">
+        {/* The shuffle bag. It empties as the library is played through and
+            only refills once everything has had a turn, so this is a real
+            reading of how much is left to hear rather than a decoration. */}
+        {bagSize > 0 && (
+          <div
+            className="bag"
+            title={`${bagRemaining} of ${bagSize} still to play before anything repeats`}
+          >
+            <div className="bag-line">
+              <Icon name="shuffle" />
+              <span>Shuffle</span>
+              <span className="bag-count">
+                {bagRemaining} of {bagSize} left
+              </span>
+            </div>
+            <div className="bag-tube">
+              <div
+                className="bag-fill"
+                style={{ width: `${Math.round((bagRemaining / bagSize) * 100)}%` }}
+              />
+            </div>
           </div>
-          <span className="bag-count">{bagRemaining}</span>
-        </div>
-      )}
+        )}
+        <button
+          type="button"
+          className={navClass(settingsOpen)}
+          onClick={onSettings}
+          aria-expanded={settingsOpen}
+        >
+          <Icon name="settings" />
+          <span className="nav-label">Settings</span>
+        </button>
+      </div>
     </nav>
   );
 }

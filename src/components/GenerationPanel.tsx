@@ -23,6 +23,7 @@ import type {
   LogLine,
 } from "../types";
 import { hms } from "../format";
+import { Icon } from "./icons";
 
 interface Props {
   open: boolean;
@@ -110,6 +111,23 @@ export function GenerationPanel({ open, onClose, pending, onLibraryChanged, onRu
     onRunChange(run);
   }, [onRunChange, run]);
 
+  // The backend only refreshes `elapsedSeconds` when the generator prints a
+  // line, and during a render it prints nothing for minutes. So the clock is
+  // run here between snapshots: each one is stamped on arrival, and while the
+  // run is live a one-second tick adds the time since. The next snapshot
+  // replaces the estimate with the backend's own figure.
+  const receivedAt = useRef(Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    receivedAt.current = Date.now();
+    setNow(receivedAt.current);
+  }, [run]);
+  useEffect(() => {
+    if (!run.running) return undefined;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [run.running]);
+
   // New rows land in the database as they finish, so reload on each success and
   // once more when the run settles.
   const lastOk = useRef(0);
@@ -165,7 +183,12 @@ export function GenerationPanel({ open, onClose, pending, onLibraryChanged, onRu
 
   const start = useCallback(
     (target: GenTarget) => {
-      void guard(() => generationStart(target, styles));
+      // Resume continues exactly what was left, whatever chips are lit now.
+      // Passing the selection would have the generator narrow the leftovers to
+      // it — and with none of them in those styles, finish at once with
+      // "0 ok, 0 failed" while the button still offered the same count.
+      const restrict = target.kind === "resume" ? [] : styles;
+      void guard(() => generationStart(target, restrict));
     },
     [guard, styles],
   );
@@ -178,6 +201,9 @@ export function GenerationPanel({ open, onClose, pending, onLibraryChanged, onRu
   const preset = PRESETS[choice] ?? PRESETS[0];
   const fraction = run.total > 0 ? Math.min(1, run.current / run.total) : 0;
   const canStart = online && !active && !blocked && !busy;
+  const elapsed = active
+    ? run.elapsedSeconds + Math.max(0, Math.floor((now - receivedAt.current) / 1000))
+    : run.elapsedSeconds;
 
   return (
     <>
@@ -197,7 +223,7 @@ export function GenerationPanel({ open, onClose, pending, onLibraryChanged, onRu
         <header className="gp-head">
           <span className="gp-title">Generator</span>
           <button type="button" className="gp-close" onClick={onClose} aria-label="Close generator">
-            ×
+            <Icon name="close" />
           </button>
         </header>
 
@@ -341,7 +367,7 @@ export function GenerationPanel({ open, onClose, pending, onLibraryChanged, onRu
                   className="btn"
                   onClick={() => start({ kind: "resume" })}
                   disabled={!canStart}
-                  title="Continue the prompts an interrupted run left pending"
+                  title="Continue every prompt an interrupted run left pending, in all styles"
                 >
                   Resume {pending}
                 </button>
@@ -350,8 +376,8 @@ export function GenerationPanel({ open, onClose, pending, onLibraryChanged, onRu
 
             {!online && !blocked && (
               <p className="gp-note">
-                Generation needs the engine online. generate.py writes its planned rows before it
-                checks, so starting against a dead server would only leave debris behind.
+                Start the engine first — generation runs on it, and it takes a moment to load
+                onto the GPU.
               </p>
             )}
           </Section>
@@ -365,11 +391,11 @@ export function GenerationPanel({ open, onClose, pending, onLibraryChanged, onRu
             </div>
 
             <div className="gp-stats">
-              <Stat label="Done" value={run.total > 0 ? `${run.current}/${run.total}` : "--"} accent={active} />
+              <Stat label="Done" value={run.total > 0 ? `${run.current}/${run.total}` : "—"} accent={active} />
               <Stat label="Ok" value={String(run.ok)} />
               <Stat label="Failed" value={String(run.failed)} />
-              <Stat label="Elapsed" value={hms(run.elapsedSeconds)} />
-              <Stat label="ETA" value={active ? hms(run.etaSeconds) : "--"} accent={active} />
+              <Stat label="Elapsed" value={hms(elapsed)} />
+              <Stat label="ETA" value={active ? hms(run.etaSeconds) : "—"} accent={active} />
             </div>
 
             <p className="gp-line" title={run.line}>

@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import random
+import re
 import signal
 import sqlite3
 import subprocess
@@ -177,6 +178,30 @@ def master(src: Path) -> bool:
         return False
     tmp.replace(src)
     return True
+
+
+def sweep_partials(out_dir: Path) -> None:
+    """Delete half-written files a killed run left in the tracks folder.
+
+    Only this script's own scratch names (see download() and master()) on its
+    own `NNNNN-title` file names, never a finished track and never anything
+    the YouTube importer is writing into the same folder. A run SIGKILLed
+    mid-save leaves them behind, and a later local scan of the folder would
+    otherwise adopt a `*.mastering.mp3` as a song. Same reasoning as the row
+    reclaim in run(): only one run drives the library at a time, so none of
+    them is in use.
+    """
+    if not out_dir.is_dir():
+        return
+    scratch = re.compile(
+        rf"^\d{{5}}[a-z]?-.*\.(mastering\.{AUDIO_FORMAT}|{AUDIO_FORMAT}\.part)$")
+    for stray in out_dir.iterdir():
+        if not scratch.match(stray.name) or not stray.is_file():
+            continue
+        try:
+            stray.unlink()
+        except OSError as e:
+            warn(f"could not remove {stray.name}: {e}")
 
 
 def download(file_url: str, dest: Path) -> bool:
@@ -533,6 +558,7 @@ def run(args: argparse.Namespace) -> int:
     db.execute("UPDATE tracks SET status='pending', task_id=NULL "
                "WHERE status='generating'")
     db.commit()
+    sweep_partials(out_dir)
 
     # --genre narrows the leftovers as well as the new plan, so a run told to
     # make one style never spends the GPU on another.
@@ -546,8 +572,14 @@ def run(args: argparse.Namespace) -> int:
     ).fetchone()["n"]
 
     if args.resume and not pending:
-        print("\n  Nothing pending — the last run finished. "
-              "Use --tracks N or --hours N to add more.\n")
+        if genre_names:
+            # Not "the last run finished": rows of other styles may well still
+            # be waiting, and saying otherwise would hide them.
+            print("\n  Nothing pending for the selected style(s). "
+                  "Resume without --genre to continue everything left.\n")
+        else:
+            print("\n  Nothing pending — the last run finished. "
+                  "Use --tracks N or --hours N to add more.\n")
         return 0
 
     # Before planning, so a run against a dead engine leaves no rows behind.
@@ -659,6 +691,12 @@ def run(args: argparse.Namespace) -> int:
             failed += 1
             print(f"  {label}  {C.R}failed{C.X} after {fmt_hms(took)}        ")
             continue
+
+        # The render is done. Saving it is not interruptible — the flag is not
+        # checked again until the next prompt — so a cancel landing now keeps
+        # the track the GPU already paid for. Announced so the app can give
+        # this step a longer grace than an in-flight render gets.
+        print(f"  {label}  {C.D}saving…{C.X}", end="\r", flush=True)
 
         # First variation updates this row; extras become sibling rows so a
         # batch_size of N yields N playable tracks.
@@ -787,8 +825,11 @@ def main() -> int:
         if _INTERRUPTED:  # second Ctrl-C: bail immediately
             die("force quit")
         _INTERRUPTED = True
-        print(f"\n\n  {C.Y}Interrupt received — finishing safely…{C.X}\n",
-              flush=True)
+        # Honest about what "safely" means: a prompt still rendering is dropped
+        # back to pending (the server finishes it, but nobody collects it); one
+        # already rendered is saved first.
+        print(f"\n\n  {C.Y}Interrupt received — the in-flight prompt stays "
+              f"pending for --resume; stopping…{C.X}\n", flush=True)
 
     signal.signal(signal.SIGINT, on_sigint)
     return run(args)

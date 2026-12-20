@@ -117,11 +117,19 @@ pub fn follow_monitor(app: &AppHandle) {
 /// Probe the window's monitor and, if it wants a different zoom than the one
 /// in force, apply it. Must run on the main thread.
 fn apply(window: &tauri::WebviewWindow, applied: &Mutex<f64>) {
-    let Some(density) = density(window) else {
-        return;
+    let (scale, described) = match density(window) {
+        Reading::Dpi(dpi) => (scale_for(dpi), format!("{dpi:.0} ppi")),
+        // On a monitor, but one whose size cannot be believed. Keeping the
+        // previous zoom would make the result depend on where the window came
+        // from — dragged off a dense 4K at 1.4x onto a projector it would stay
+        // at 1.4x and overflow, while the same projector at startup gets 1.0x.
+        // The stylesheet's own size is the only answer that is the same both
+        // ways.
+        Reading::Unreadable => (1.0, "monitor size unreadable".to_string()),
+        // Not on a monitor at all (unrealised, or hiding): nothing has changed
+        // about the screen, so nothing should change about the zoom.
+        Reading::NoMonitor => return,
     };
-
-    let scale = scale_for(density);
     let mut last = match applied.lock() {
         Ok(last) => last,
         Err(poisoned) => poisoned.into_inner(),
@@ -132,7 +140,7 @@ fn apply(window: &tauri::WebviewWindow, applied: &Mutex<f64>) {
 
     match window.set_zoom(scale) {
         Ok(()) => {
-            println!("display: {density:.0} ppi, interface at {scale:.2}x");
+            println!("display: {described}, interface at {scale:.2}x");
             *last = scale;
         }
         // Left unrecorded in `applied`, so the next poll tries again rather
@@ -148,8 +156,32 @@ fn scale_for(dpi: f64) -> f64 {
     (raw / STEP).round() * STEP
 }
 
-/// Pixels per inch of the monitor this window is currently on, or None when
-/// that cannot be established.
+/// What the monitor under the window says about its density.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reading {
+    /// No monitor to ask: the window is not realised, or is hidden.
+    NoMonitor,
+    /// A monitor, reporting a zero or implausible physical size — common on
+    /// televisions, projectors and some KVMs.
+    Unreadable,
+    /// Pixels per inch.
+    Dpi(f64),
+}
+
+/// Density from a monitor's logical pixel diagonal and its EDID millimetres.
+fn reading_for(pixels: f64, millimetres: f64) -> Reading {
+    if pixels <= 0.0 || millimetres <= 0.0 {
+        return Reading::Unreadable;
+    }
+    let dpi = pixels / (millimetres / 25.4);
+    if PLAUSIBLE_DPI.contains(&dpi) {
+        Reading::Dpi(dpi)
+    } else {
+        Reading::Unreadable
+    }
+}
+
+/// The density of the monitor this window is currently on.
 ///
 /// Measured on the diagonal rather than across the width, because that is the
 /// one reading a rotated monitor cannot get wrong. GDK reports geometry in the
@@ -158,31 +190,32 @@ fn scale_for(dpi: f64) -> f64 {
 /// with width would then be off by the aspect ratio. The diagonal is the same
 /// line whichever way up the monitor is.
 #[cfg(target_os = "linux")]
-fn density(window: &tauri::WebviewWindow) -> Option<f64> {
+fn density(window: &tauri::WebviewWindow) -> Reading {
     use gtk::gdk::prelude::MonitorExt;
     use gtk::prelude::WidgetExt;
 
-    let gtk_window = window.gtk_window().ok()?;
+    let Ok(gtk_window) = window.gtk_window() else {
+        return Reading::NoMonitor;
+    };
     // None until the window is realised, and again once it is hidden.
-    let gdk_window = gtk_window.window()?;
-    let monitor = gtk_window.display().monitor_at_window(&gdk_window)?;
+    let Some(gdk_window) = gtk_window.window() else {
+        return Reading::NoMonitor;
+    };
+    let Some(monitor) = gtk_window.display().monitor_at_window(&gdk_window) else {
+        return Reading::NoMonitor;
+    };
 
     let geometry = monitor.geometry();
     let pixels = f64::from(geometry.width()).hypot(f64::from(geometry.height()));
     let millimetres = f64::from(monitor.width_mm()).hypot(f64::from(monitor.height_mm()));
-    if pixels <= 0.0 || millimetres <= 0.0 {
-        return None;
-    }
-
-    let dpi = pixels / (millimetres / 25.4);
-    PLAUSIBLE_DPI.contains(&dpi).then_some(dpi)
+    reading_for(pixels, millimetres)
 }
 
 /// Every other platform already resolves this itself — Windows and macOS scale
 /// the webview by the display's own factor — so there is nothing to correct.
 #[cfg(not(target_os = "linux"))]
-fn density(_window: &tauri::WebviewWindow) -> Option<f64> {
-    None
+fn density(_window: &tauri::WebviewWindow) -> Reading {
+    Reading::NoMonitor
 }
 
 #[cfg(test)]
@@ -218,6 +251,21 @@ mod tests {
         assert!(
             !PLAUSIBLE_DPI.contains(&(3840.0_f64.hypot(2160.0) / (160.0_f64.hypot(90.0) / 25.4)))
         );
+    }
+
+    #[test]
+    fn a_monitor_with_no_believable_size_is_unreadable_not_unknown() {
+        // Zero millimetres, as many projectors and KVMs report.
+        assert_eq!(reading_for(3840.0_f64.hypot(2160.0), 0.0), Reading::Unreadable);
+        // The 16x9 cm television from above.
+        assert_eq!(
+            reading_for(3840.0_f64.hypot(2160.0), 160.0_f64.hypot(90.0)),
+            Reading::Unreadable
+        );
+        assert!(matches!(
+            reading_for(3440.0_f64.hypot(1440.0), 800.0_f64.hypot(335.0)),
+            Reading::Dpi(_)
+        ));
     }
 
     #[test]

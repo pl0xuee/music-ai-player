@@ -1,13 +1,48 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { appVersion, checkForUpdate, installUpdate, mediaKeyStatus, pickSaveFolder } from "../api";
 import type { UpdateInfo } from "../api";
 import type { MediaKeys, Stats } from "../types";
+import { useDrawer } from "./useDrawer";
+import { Icon } from "./icons";
 
 /** Where each preference is remembered. Shared with the panels that use them. */
 export const CROSSFADE_KEY = "music-ai-player.crossfade";
 export const DESTINATION_KEY = "music-ai-player.youtube.destination";
 export const VOLUME_KEY = "music-ai-player.volume";
+
+// The download folder is set from two drawers — here and the YouTube one — and
+// both stay mounted for the life of the window. Each used to read storage once
+// into its own state, so a folder chosen in one never reached the other, and
+// the YouTube box would write its stale copy back on blur and undo the choice.
+// Storage is now the single owner, and every reader is told when it changes.
+const destinationListeners = new Set<() => void>();
+
+function subscribeDestination(listener: () => void): () => void {
+  destinationListeners.add(listener);
+  return () => destinationListeners.delete(listener);
+}
+
+function readDestination(): string | null {
+  return window.localStorage.getItem(DESTINATION_KEY);
+}
+
+/** Remember a download folder, or forget it with `null`, and tell every reader. */
+export function saveDestination(dir: string | null): void {
+  if (dir === null) window.localStorage.removeItem(DESTINATION_KEY);
+  else window.localStorage.setItem(DESTINATION_KEY, dir);
+  for (const listener of destinationListeners) listener();
+}
+
+/**
+ * The folder downloads are saved to, `null` for the library's own.
+ *
+ * A string snapshot, so React compares it by value and an unchanged folder
+ * does not re-render anything.
+ */
+export function useDestination(): string | null {
+  return useSyncExternalStore(subscribeDestination, readDestination);
+}
 
 interface Props {
   open: boolean;
@@ -29,9 +64,7 @@ interface Props {
  */
 export function SettingsPanel({ open, onClose, stats, crossfade, onCrossfade }: Props) {
   const [keys, setKeys] = useState<MediaKeys | null>(null);
-  const [destination, setDestination] = useState<string | null>(() =>
-    window.localStorage.getItem(DESTINATION_KEY),
-  );
+  const destination = useDestination();
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
@@ -42,18 +75,8 @@ export function SettingsPanel({ open, onClose, stats, crossfade, onCrossfade }: 
     if (!open) return undefined;
     void mediaKeyStatus().then(setKeys);
     void appVersion().then(setVersion);
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, open]);
-
-  const saveDestination = (dir: string | null): void => {
-    setDestination(dir);
-    if (dir === null) window.localStorage.removeItem(DESTINATION_KEY);
-    else window.localStorage.setItem(DESTINATION_KEY, dir);
-  };
+  }, [open]);
+  const drawerRef = useDrawer(open, onClose);
 
   return (
     <>
@@ -63,6 +86,7 @@ export function SettingsPanel({ open, onClose, stats, crossfade, onCrossfade }: 
         aria-hidden="true"
       />
       <section
+        ref={drawerRef}
         className={open ? "genpanel is-open" : "genpanel"}
         aria-label="Settings"
         aria-hidden={!open}
@@ -70,7 +94,7 @@ export function SettingsPanel({ open, onClose, stats, crossfade, onCrossfade }: 
         <header className="gp-head">
           <span className="gp-title">Settings</span>
           <button type="button" className="gp-close" onClick={onClose} aria-label="Close">
-            ×
+            <Icon name="close" />
           </button>
         </header>
 

@@ -1,16 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { PanelView } from "./PanelTabs";
-import { PanelTabs } from "./PanelTabs";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "./icons";
 import { Picker } from "./Picker";
 import type { Playlist, Track } from "../types";
 import { SOURCE_LABEL, isGenerated, meaningfulGenre } from "../types";
 import { clock, key } from "../format";
 import { searchTracks } from "../search";
+import { opensUpward } from "./popover";
 
 interface Props {
-  view: PanelView;
-  onView: (view: PanelView) => void;
-  playlistCount: number;
   onRefresh: () => void;
   refreshing: boolean;
   genre: string;
@@ -29,9 +26,6 @@ interface Props {
 
 export function LibraryPanel(props: Props) {
   const {
-    view,
-    onView,
-    playlistCount,
     onRefresh,
     refreshing,
     genre,
@@ -52,6 +46,17 @@ export function LibraryPanel(props: Props) {
   const [menuFor, setMenuFor] = useState<number | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  // Whether the open menu hangs above its row: one opened from the last rows
+  // in view would otherwise land below the fold of the list. Measured against
+  // the row's tools, which the menu is positioned from, before paint.
+  const [menuUp, setMenuUp] = useState(false);
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    const anchor = menu?.parentElement ?? null;
+    if (menuFor !== null && menu !== null && anchor !== null) {
+      setMenuUp(opensUpward(anchor, menu));
+    }
+  }, [menuFor]);
 
   // The search lives here rather than in App because nothing outside this panel
   // reads it. The genre filter is App's because the shuffle bag draws through
@@ -111,57 +116,59 @@ export function LibraryPanel(props: Props) {
   }, [menuFor]);
 
   return (
-    <aside className="aside" aria-label="Library">
-      <header className="lib-head">
-        <PanelTabs view={view} onView={onView} playlistCount={playlistCount} />
-
-        {/* Beside the tabs rather than on a line of its own: a few words is all
-            a query ever is, and a field that wide leaves the header's second
-            line carrying almost nothing. */}
-        <div className="lib-find">
-          <svg className="lib-find-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="10.5" cy="10.5" r="6.5" />
-            <path d="m15.4 15.4 4.6 4.6" />
-          </svg>
-          <input
-            ref={fieldRef}
-            type="text"
-            className="input is-find"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key !== "Escape") return;
-              // Escape empties a field with something in it and steps out of
-              // one without, so it is never a key that appears to do nothing.
-              if (query === "") event.currentTarget.blur();
-              else setQuery("");
-            }}
-            placeholder="Search title, artist, genre"
-            aria-label="Search the library"
-            title="Search the library — Ctrl+F, or /"
-            spellCheck={false}
-            autoComplete="off"
-          />
-          {query !== "" && (
-            <button
-              type="button"
-              className="lib-find-clear"
-              onClick={() => {
-                setQuery("");
-                fieldRef.current?.focus();
-              }}
-              aria-label="Clear the search"
-              title="Clear the search"
-            >
-              ✕
-            </button>
-          )}
+    <section className="aside" aria-label="Library">
+      <header className="page-head">
+        <div className="page-titles">
+          <h2 className="page-title">Library</h2>
+          <span className="page-sub">
+            {searching
+              ? `${found.length} of ${tracks.length} tracks`
+              : tracks.length === 1
+                ? "1 track"
+                : `${tracks.length} tracks`}
+          </span>
         </div>
 
-        <div className="lib-tools">
+        <div className="page-actions">
+          <div className="lib-find">
+            <Icon name="search" />
+            <input
+              ref={fieldRef}
+              type="text"
+              className="input is-find"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape") return;
+                // Escape empties a field with something in it and steps out of
+                // one without, so it is never a key that appears to do nothing.
+                if (query === "") event.currentTarget.blur();
+                else setQuery("");
+              }}
+              placeholder="Search"
+              aria-label="Search the library"
+              title="Search title, artist or genre — Ctrl+F, or /"
+              spellCheck={false}
+              autoComplete="off"
+            />
+            {query !== "" && (
+              <button
+                type="button"
+                className="lib-find-clear"
+                onClick={() => {
+                  setQuery("");
+                  fieldRef.current?.focus();
+                }}
+                aria-label="Clear the search"
+                title="Clear the search"
+              >
+                <Icon name="close" />
+              </button>
+            )}
+          </div>
+
           {genreOptions.length > 0 && (
             <Picker
-              className="is-quiet"
               label="Filter by genre"
               value={genre}
               onChange={onGenre}
@@ -171,21 +178,15 @@ export function LibraryPanel(props: Props) {
               ]}
             />
           )}
-          <span className="lib-count">
-            {searching ? `${found.length} of ${tracks.length}` : `${tracks.length} ready`}
-          </span>
           <button
             type="button"
-            className="icon"
+            className="icon is-bordered"
             onClick={onRefresh}
             disabled={refreshing}
             title="Re-read the library and drop tracks whose files have gone"
             aria-label="Refresh the library"
           >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M20 12a8 8 0 1 1-2.34-5.66" />
-              <path d="M20 4v4.5h-4.5" />
-            </svg>
+            <Icon name="refresh" />
           </button>
         </div>
       </header>
@@ -205,8 +206,20 @@ export function LibraryPanel(props: Props) {
           </p>
         )}
 
+        {found.length > 0 && (
+          <div className="cols is-lib" aria-hidden="true">
+            <span className="is-num">#</span>
+            <span>Title</span>
+            <span>Tempo</span>
+            <span>Key</span>
+            <span className="is-num">Time</span>
+            <span />
+            <span />
+          </div>
+        )}
+
         {found.map((track, index) => {
-          const classes = ["row", "is-pl"];
+          const classes = ["row"];
           if (track.id === currentId) classes.push("is-current");
           if (track.rating === -1) classes.push("is-buried");
           const open = menuFor === track.id;
@@ -220,7 +233,14 @@ export function LibraryPanel(props: Props) {
                 aria-current={track.id === currentId}
                 title={track.title}
               >
-                <span className="row-index">{String(index + 1).padStart(2, "0")}</span>
+                <span className="row-index">
+                  <span className="row-n">{index + 1}</span>
+                  <span className="row-eq" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                </span>
                 <span className="row-stack">
                   <span className="row-title">{track.title}</span>
                   <span className="row-sub">{subtitle(track)}</span>
@@ -229,10 +249,22 @@ export function LibraryPanel(props: Props) {
                     for them. Each row is its own grid, so a cell left out
                     entirely would shift every column after it out of line with
                     the row above. */}
-                <span className="row-bpm">{isGenerated(track) ? `${track.bpm} BPM` : ""}</span>
-                <span className="row-key">{isGenerated(track) ? key(track.keyScale) : ""}</span>
-                <span className="row-time">{clock(track.duration ?? 0)}</span>
-                <span className={track.rating === 1 ? "row-mark is-up" : "row-mark"}>
+                <span className={isGenerated(track) ? "row-bpm" : "row-bpm is-empty"}>
+                  {isGenerated(track) ? `${track.bpm} BPM` : "—"}
+                </span>
+                <span className={isGenerated(track) ? "row-key" : "row-key is-empty"}>
+                  {isGenerated(track) ? key(track.keyScale) : "—"}
+                </span>
+                <span className="row-num">{clock(track.duration ?? 0)}</span>
+                <span
+                  className={
+                    track.id === queuedId
+                      ? "row-mark is-next"
+                      : track.rating === 1
+                        ? "row-mark is-up"
+                        : "row-mark"
+                  }
+                >
                   {marker(track, queuedId)}
                 </span>
               </button>
@@ -251,11 +283,15 @@ export function LibraryPanel(props: Props) {
                   aria-label={`Add ${track.title} to a playlist`}
                   title="Add to a playlist"
                 >
-                  +
+                  <Icon name="plus" />
                 </button>
 
                 {open && (
-                  <div className="pl-menu" role="menu" ref={menuRef}>
+                  <div
+                    className={menuUp ? "pl-menu is-up" : "pl-menu"}
+                    role="menu"
+                    ref={menuRef}
+                  >
                     <p className="pl-menu-head">Add to</p>
                     {playlists.map((playlist) => (
                       <button
@@ -310,7 +346,7 @@ export function LibraryPanel(props: Props) {
           );
         })}
       </div>
-    </aside>
+    </section>
   );
 }
 
@@ -318,9 +354,10 @@ export function LibraryPanel(props: Props) {
  * The line under the title: who to credit, and where the audio came from.
  *
  * A generated row has no artist, so it shows the genre it was rendered for —
- * which is the closest thing it has to one.
+ * which is the closest thing it has to one. Shared with the playlist rows, so
+ * the same track is described the same way wherever it is listed.
  */
-function subtitle(track: Track): string {
+export function subtitle(track: Track): string {
   if (isGenerated(track)) return meaningfulGenre(track) ?? SOURCE_LABEL.generated;
   // Artist or channel, then where it came from — and the genre only when it is
   // not just the source repeating itself.
@@ -330,8 +367,9 @@ function subtitle(track: Track): string {
 
 /** Mirrors the schema's rating values rather than inventing new symbols. */
 function marker(track: Track, queuedId: number | null): string {
-  if (track.id === queuedId) return "»";
-  if (track.rating === 1) return "+";
+  if (track.id === queuedId) return "Next";
+  // A heart rather than "+": the add-to-playlist button beside it is a "+".
+  if (track.rating === 1) return "♥";
   if (track.rating === -1) return "−";
   return "";
 }

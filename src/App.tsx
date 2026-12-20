@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { GenerationPanel } from "./components/GenerationPanel";
 import { LibraryPanel } from "./components/LibraryPanel";
@@ -62,8 +62,6 @@ export default function App() {
   bagRef.current ??= new ShuffleBag();
   const bag = bagRef.current;
   const playerRef = useRef<Player | null>(null);
-  /** Read inside the player-construction effect, which must not re-run on it. */
-  const volumeRef = useRef(0.8);
 
   const [library, setLibrary] = useState<Track[]>([]);
   const [visible, setVisible] = useState<Track[]>([]);
@@ -90,8 +88,38 @@ export default function App() {
     const saved = Number(stored);
     return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.8;
   });
+  /**
+   * Read inside the player-construction effect, which must not re-run on it.
+   *
+   * Seeded from the restored state rather than a constant. That effect runs
+   * before the one that keeps this in step, so a hard-coded start was what the
+   * player got on every launch: the slider read 20% and the first track played
+   * at 80%.
+   */
+  const volumeRef = useRef(volume);
   const [bagCounts, setBagCounts] = useState({ remaining: 0, size: 0 });
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNoticeState] = useState<Notice | null>(null);
+  const noticeSeq = useRef(0);
+  /** Something went wrong. Shown until dismissed, and nothing informational replaces it. */
+  const reportError = useCallback((message: string) => {
+    noticeSeq.current += 1;
+    setNoticeState({ id: noticeSeq.current, message, kind: "error" });
+  }, []);
+  /**
+   * Something worth knowing that needs no action: shown for a few seconds.
+   *
+   * There is one notice slot, and a confirmation that lands a moment after a
+   * failure — the media-key hint arriving just after the library failed to
+   * load — must not be the reason the user never learns why it is empty.
+   */
+  const inform = useCallback((message: string) => {
+    noticeSeq.current += 1;
+    const id = noticeSeq.current;
+    setNoticeState((now) => (now?.kind === "error" ? now : { id, message, kind: "info" }));
+    window.setTimeout(() => {
+      setNoticeState((now) => (now?.id === id ? null : now));
+    }, INFO_NOTICE_MS);
+  }, []);
 
   // Outside the shell the hash can open a drawer straight away, so every
   // surface is reachable by loading a URL. `IN_TAURI` is true in the app, in
@@ -101,6 +129,7 @@ export default function App() {
   const [downloading, setDownloading] = useState(0);
   /** True while a folder scan is walking and probing. */
   const [scanning, setScanning] = useState(false);
+  const scanningRef = useRef(false);
   /** True while the library is being re-read and checked for missing files. */
   const [refreshing, setRefreshing] = useState(false);
   const [curation, setCuration] = useState<CurationExport | null>(null);
@@ -154,6 +183,11 @@ export default function App() {
   // handing the player a row it already knows is dead. Cleared on every library
   // reload, so a drive that comes back is not remembered as broken.
   const deadRef = useRef<Set<number>>(new Set());
+  // Tracks the shuffle bag drew for the player that have not been heard yet.
+  // When the player throws one of those away, the draw goes back into the bag —
+  // and only those: a track that was heard earlier in the cycle and is then
+  // queued from a playlist and dropped must stay drawn.
+  const bagDrawsRef = useRef<Set<number>>(new Set());
   // Which playlist `items` was loaded for, and which one the playlist queue is
   // walking. Browsing to another playlist must not change what plays after
   // this track; an edit to the playlist that is playing must.
@@ -163,6 +197,13 @@ export default function App() {
     if (queueMode === "playlist" && itemsOwnerRef.current !== queuedPlaylistRef.current) return;
     queueRef.current = { mode: queueMode, items };
   });
+  // An edit to the playlist being walked — the queued entry removed, the order
+  // changed — changes what comes next, so the idle deck is asked again. After
+  // the effect above, which is what hands the player the new rows.
+  useEffect(() => {
+    if (queueRef.current.mode !== "playlist" || queueRef.current.items !== items) return;
+    playerRef.current?.requeue();
+  }, [items]);
 
   const byId = useMemo(() => new Map(library.map((track) => [track.id, track])), [library]);
   const current = currentId === null ? null : (byId.get(currentId) ?? null);
@@ -175,6 +216,7 @@ export default function App() {
 
   useEffect(() => {
     const dead = deadRef.current;
+    const draws = bagDrawsRef.current;
     const player = new Player(async (track) => {
       try {
         const url = await trackSourceUrl(track.id);
@@ -194,9 +236,18 @@ export default function App() {
     // end of a track, the crossfade preload — arrives here.
     player.setNextSelector((current) => {
       const queue = queueRef.current;
-      return queue.mode === "playlist"
-        ? nextInPlaylist(queue.items, current, dead)
-        : bag.next(current);
+      if (queue.mode === "playlist") return nextInPlaylist(queue.items, current, dead);
+      // The bag knows nothing of files, so it will happily draw a row this
+      // session has already found dead — an unplugged drive costs a crossfade
+      // and a notice every time one comes round. Redraw past them, a bounded
+      // number of times: they are drawn now, so they will not come back this
+      // cycle, and a library that is mostly gone must not spin here.
+      let pick = bag.next(current);
+      for (let redraw = 0; pick !== null && dead.has(pick.id) && redraw < 16; redraw += 1) {
+        pick = bag.next(current);
+      }
+      if (pick !== null) draws.add(pick.id);
+      return pick;
     });
     setAnalyser(player.analyser);
     player.setVolume(volumeRef.current);
@@ -207,18 +258,29 @@ export default function App() {
         setDeck(id);
         syncBag();
         if (track === null) return;
+        draws.delete(track.id);
         const history = historyRef.current;
         if (history[history.length - 1] !== track.id) history.push(track.id);
         if (history.length > 100) history.splice(0, history.length - 100);
         // Count the play as soon as the deck takes over, not when it ends —
         // a crossfade means the previous track never truly "ends".
-        void markPlayed(track.id);
+        void markPlayed(track.id).catch(() => {
+          /* A play count that did not land is not worth interrupting anyone for. */
+        });
         const bump = (rows: Track[]): Track[] =>
           rows.map((row) => (row.id === track.id ? { ...row, playCount: row.playCount + 1 } : row));
         setLibrary(bump);
         setVisible(bump);
       }),
       player.on("queued", ({ track }) => setQueuedId(track?.id ?? null)),
+      player.on("discarded", ({ track }) => {
+        if (!draws.delete(track.id)) return;
+        bag.unmark(track.id);
+        syncBag();
+      }),
+      // Resolved to a URL, then refused by the engine: as dead as a missing
+      // file for this session, so both selectors step over it from now on.
+      player.on("unplayable", ({ track }) => dead.add(track.id)),
       player.on("statechange", ({ playing: isPlaying }) => setPlaying(isPlaying)),
       player.on("progress", (event) => {
         positionRef.current = event.position;
@@ -226,7 +288,7 @@ export default function App() {
         setDuration(event.duration);
       }),
       player.on("crossfade", (event) => setFade(event.progress >= 1 ? null : event)),
-      player.on("error", ({ message }) => setNotice(message)),
+      player.on("error", ({ message }) => reportError(message)),
     ];
 
     return () => {
@@ -234,7 +296,7 @@ export default function App() {
       player.dispose();
       playerRef.current = null;
     };
-  }, [bag, syncBag]);
+  }, [bag, reportError, syncBag]);
 
   // -- library --------------------------------------------------------------
 
@@ -257,7 +319,7 @@ export default function App() {
         bag.setLibrary(tracks);
         syncBag();
       } catch (err) {
-        if (!cancelled) setNotice(describe(err));
+        if (!cancelled) reportError(describe(err));
       } finally {
         if (!cancelled) setLoaded(true);
       }
@@ -265,23 +327,32 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [bag, libraryVersion, syncBag]);
+  }, [bag, libraryVersion, reportError, syncBag]);
+
+  // Changing the filter changes what the bag would draw, but the track already
+  // queued on the idle deck came from the old one. Requeue, or the transport
+  // goes on naming — and then plays — a techno track under "ambient". The
+  // first run only applies the stored filter, and a player with nothing
+  // current ignores the request anyway.
+  useEffect(() => {
+    bag.setGenre(genre);
+    syncBag();
+    playerRef.current?.requeue();
+  }, [bag, genre, syncBag]);
 
   useEffect(() => {
     let cancelled = false;
-    bag.setGenre(genre);
-    syncBag();
     void listTracks(genre === "all" ? null : genre)
       .then((rows) => {
         if (!cancelled) setVisible(rows);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setNotice(describe(err));
+        if (!cancelled) reportError(describe(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [bag, genre, libraryVersion, syncBag]);
+  }, [genre, libraryVersion, reportError]);
 
   // -- playlists ------------------------------------------------------------
 
@@ -297,12 +368,12 @@ export default function App() {
         );
       })
       .catch((err: unknown) => {
-        if (!cancelled) setNotice(describe(err));
+        if (!cancelled) reportError(describe(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [playlistVersion]);
+  }, [playlistVersion, reportError]);
 
   useEffect(() => {
     if (playlistId === null) {
@@ -318,19 +389,19 @@ export default function App() {
         setItems(rows);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setNotice(describe(err));
+        if (!cancelled) reportError(describe(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [playlistId, playlistVersion, libraryVersion]);
+  }, [playlistId, playlistVersion, libraryVersion, reportError]);
 
   /** Run a playlist mutation, then refresh both the list and its contents. */
   const mutate = useCallback(
     (action: Promise<unknown>) => {
-      void action.then(reloadPlaylists).catch((err: unknown) => setNotice(describe(err)));
+      void action.then(reloadPlaylists).catch((err: unknown) => reportError(describe(err)));
     },
-    [reloadPlaylists],
+    [reloadPlaylists, reportError],
   );
 
   // -- actions --------------------------------------------------------------
@@ -419,15 +490,52 @@ export default function App() {
       const id = currentId;
       setLibrary((rows) => rows.map((row) => (row.id === id ? { ...row, rating } : row)));
       setVisible((rows) => rows.map((row) => (row.id === id ? { ...row, rating } : row)));
+      // The open playlist styles buried rows from its own copy of the rating.
+      setItems((rows) => rows.map((row) => (row.id === id ? { ...row, rating } : row)));
+      // And the queue may be walking a playlist that is not the one on screen,
+      // which the effect that syncs it from `items` deliberately leaves alone.
+      const queue = queueRef.current;
+      queueRef.current = {
+        ...queue,
+        items: queue.items.map((row) => (row.id === id ? { ...row, rating } : row)),
+      };
       bag.setRating(id, rating);
       syncBag();
-      void rateTrack(id, rating).catch((err: unknown) => setNotice(describe(err)));
+      void rateTrack(id, rating).catch((err: unknown) => reportError(describe(err)));
     },
-    [bag, currentId, syncBag],
+    [bag, currentId, reportError, syncBag],
   );
+
+  /**
+   * The newest transport handlers, for listeners that are bound once.
+   *
+   * Every track change rebuilds `library` to bump a play count, and with it
+   * the handlers that close over it. Re-subscribing the backend listeners each
+   * time goes through an async `listen()`, and a media key pressed while that
+   * is in flight — just as a crossfade completes, say — fell into the gap and
+   * did nothing. Refreshed in a layout effect, which runs before the browser
+   * or the backend can deliver anything to the committed tree.
+   */
+  const transportRef = useRef({
+    toggle: () => {},
+    skip: () => {},
+    previous: () => {},
+    volume: (_level: number) => {},
+    level: 0,
+  });
+  useLayoutEffect(() => {
+    transportRef.current = {
+      toggle: handleToggle,
+      skip: handleSkip,
+      previous: handlePrevious,
+      volume: handleVolume,
+      level: volume,
+    };
+  });
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
+      const transport = transportRef.current;
       // A control that handled the key itself (the pickers move their
       // highlight on the arrows and open on Space) has the last word, and a
       // chord like Ctrl+Arrow belongs to the webview, not the transport.
@@ -444,24 +552,24 @@ export default function App() {
       if (event.code === "Space") {
         event.preventDefault();
         // Held down, Space would toggle on every auto-repeat.
-        if (!event.repeat) handleToggle();
+        if (!event.repeat) transport.toggle();
       } else if (event.code === "ArrowRight") {
         event.preventDefault();
-        handleSkip();
+        transport.skip();
       } else if (event.code === "ArrowLeft") {
         event.preventDefault();
-        handlePrevious();
+        transport.previous();
       } else if (event.code === "ArrowUp") {
         event.preventDefault();
-        handleVolume(Math.min(1, volume + 0.05));
+        transport.volume(Math.min(1, transport.level + 0.05));
       } else if (event.code === "ArrowDown") {
         event.preventDefault();
-        handleVolume(Math.max(0, volume - 0.05));
+        transport.volume(Math.max(0, transport.level - 0.05));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [handlePrevious, handleSkip, handleToggle, handleVolume, volume]);
+  }, []);
 
   /**
    * The tray menu and the OS media keys both arrive here as backend events, so
@@ -471,29 +579,43 @@ export default function App() {
    */
   useEffect(() => {
     const unsubscribe = [
-      onTransport(EVENTS.playPause, handleToggle),
-      onTransport(EVENTS.next, handleSkip),
-      onTransport(EVENTS.previous, handlePrevious),
+      onTransport(EVENTS.playPause, () => transportRef.current.toggle()),
+      onTransport(EVENTS.next, () => transportRef.current.skip()),
+      onTransport(EVENTS.previous, () => transportRef.current.previous()),
     ];
     return () => {
       for (const off of unsubscribe) off();
     };
-  }, [handlePrevious, handleSkip, handleToggle]);
+  }, []);
 
   // A media key that silently does nothing is worse than one that is missing,
   // so say which surface still works instead of leaving the user guessing.
+  //
+  // Only into an empty slot, and kept until dismissed. This arrives on every
+  // launch, moments after the library load — which is exactly when a load
+  // error would be on screen, and the reason the library is empty must not be
+  // replaced by advice about media keys.
   useEffect(() => {
-    void mediaKeyStatus().then((keys) => {
-      if (keys.unclaimed.length > 0) {
-        setNotice(
-          `${keys.unclaimed.join(", ")} already belongs to another application — use the tray menu instead.`,
-        );
-      } else if (keys.wayland) {
-        setNotice(
-          "Media keys are bound through XWayland: on a native Wayland session they may only reach X11 windows. The tray menu always works.",
-        );
-      }
-    });
+    const hint = (message: string): void => {
+      noticeSeq.current += 1;
+      const id = noticeSeq.current;
+      setNoticeState((now) => now ?? { id, message, kind: "info" });
+    };
+    void mediaKeyStatus()
+      .then((keys) => {
+        if (keys.unclaimed.length > 0) {
+          hint(
+            `${keys.unclaimed.join(", ")} already belongs to another application — use the tray menu instead.`,
+          );
+        } else if (keys.wayland) {
+          hint(
+            "Media keys are bound through XWayland: on a native Wayland session they may only reach X11 windows. The tray menu always works.",
+          );
+        }
+      })
+      .catch(() => {
+        /* No status means no advice; the keys themselves are unaffected. */
+      });
   }, []);
 
   // What the desktop shows and what its media keys act on. Sent on every track
@@ -544,6 +666,16 @@ export default function App() {
   const adopt = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return null;
+      // One scan at a time. Two running at once each look a path up before
+      // either has inserted it, so a folder dropped twice landed in the library
+      // twice — and the first to finish cleared the indicator on the second.
+      // A ref rather than `scanning`, which a second drop in the same tick
+      // would still read as false.
+      if (scanningRef.current) {
+        inform("Already adding files — drop them again once this scan has finished.");
+        return null;
+      }
+      scanningRef.current = true;
       setScanning(true);
       try {
         const report = await scanLocal(paths);
@@ -554,16 +686,17 @@ export default function App() {
         if (report.skipped > 0) parts.push(`${report.skipped} already in the library`);
         if (report.failed > 0) parts.push(`${report.failed} could not be read`);
         if (report.truncated) parts.push("stopped at the 20,000-file limit");
-        setNotice(parts.length === 0 ? "No audio files there." : `${parts.join(" · ")}.`);
+        inform(parts.length === 0 ? "No audio files there." : `${parts.join(" · ")}.`);
         return report;
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        reportError(describe(err));
         return null;
       } finally {
+        scanningRef.current = false;
         setScanning(false);
       }
     },
-    [reloadLibrary],
+    [inform, reloadLibrary, reportError],
   );
 
   /**
@@ -580,25 +713,26 @@ export default function App() {
         reloadLibrary();
         reloadPlaylists();
         if (report.removed > 0) {
-          setNotice(
+          inform(
             `Removed ${report.removed} track${report.removed === 1 ? "" : "s"} whose file had gone.`,
           );
         }
       })
-      .catch((err: unknown) => setNotice(err instanceof Error ? err.message : String(err)))
+      .catch((err: unknown) => reportError(describe(err)))
       .finally(() => setRefreshing(false));
-  }, [reloadLibrary, reloadPlaylists]);
+  }, [inform, reloadLibrary, reloadPlaylists, reportError]);
 
   const [localOpen, setLocalOpen] = useState(!IN_TAURI && devPanel() === "files");
   const [settingsOpen, setSettingsOpen] = useState(!IN_TAURI && devPanel() === "settings");
   const [crossfade, setCrossfadeState] = useState(() => {
-    // Same trap as the volume above: `Number(null)` is 0. Safe here only
-    // because a zero-length crossfade is not a value worth restoring, so the
-    // `> 0` test rejects both "absent" and "off" alike.
+    // Same trap as the volume above: `Number(null)` is 0, and 0 is "off" — a
+    // setting the slider offers and the user can mean. So absence is caught on
+    // the string, and the number only has to be in range. Over the top is
+    // clamped rather than discarded, to the same ceiling the player enforces.
     const stored = window.localStorage.getItem(CROSSFADE_KEY);
     if (stored === null) return CROSSFADE_SECONDS;
     const saved = Number(stored);
-    return Number.isFinite(saved) && saved > 0 ? saved : CROSSFADE_SECONDS;
+    return Number.isFinite(saved) && saved >= 0 ? Math.min(saved, 20) : CROSSFADE_SECONDS;
   });
   const handleCrossfade = useCallback((seconds: number) => {
     setCrossfadeState(seconds);
@@ -638,7 +772,7 @@ export default function App() {
 
   // The whole visual idea, in two lines: the accent is the deck that is
   // sounding, and across a handover it sits between the two exactly as the
-  // audio does. Everything colour-carrying in styles.css reads these.
+  // audio does. Everything colour-carrying in app.css reads these.
   const fading = fade !== null && fade.progress < 1;
   const live = liveColour(deck, fading ? fade.progress : null);
   const incoming = fading ? deckColour(deck === "A" ? "B" : "A").css : null;
@@ -648,8 +782,14 @@ export default function App() {
   } as React.CSSProperties;
 
   return (
-    <div className="shell" style={shellStyle}>
+    <div className={playing ? "shell is-playing" : "shell"} style={shellStyle}>
       <Rail
+        view={view}
+        onView={setView}
+        trackCount={library.length}
+        playlists={playlists}
+        playlistId={playlistId}
+        onSelectPlaylist={setPlaylistId}
         onAddLocal={() => setLocalOpen((open) => !open)}
         onImport={() => setImportOpen((open) => !open)}
         onGenerate={() => setGeneratorOpen((open) => !open)}
@@ -659,6 +799,10 @@ export default function App() {
         bagRemaining={bagCounts.remaining}
         bagSize={bagCounts.size}
         onSettings={() => setSettingsOpen((open) => !open)}
+        localOpen={localOpen}
+        importOpen={importOpen}
+        generatorOpen={generatorOpen}
+        settingsOpen={settingsOpen}
       />
 
       {empty ? (
@@ -680,15 +824,12 @@ export default function App() {
           </div>
           {view === "library" ? (
             <LibraryPanel
-              view={view}
-              onView={setView}
-              playlistCount={playlists.length}
               genre={genre}
               genreOptions={genreOptions}
               onGenre={setGenre}
               onRefresh={handleRefresh}
               refreshing={refreshing}
-                                tracks={visible}
+              tracks={visible}
               currentId={currentId}
               queuedId={queuedId}
               onPlay={(track) => playFrom(track, "shuffle")}
@@ -700,7 +841,7 @@ export default function App() {
                     // Confirmed either way. Adding a track to a playlist on
                     // another tab changes nothing the user can see from here,
                     // so silence would be indistinguishable from a dead button.
-                    setNotice(
+                    inform(
                       added
                         ? `Added “${track.title}” to “${name}”.`
                         : `“${track.title}” is already in “${name}”.`,
@@ -715,7 +856,7 @@ export default function App() {
                       // Select it too: someone who just named a playlist is
                       // more likely than not to want to look at it.
                       setPlaylistId(id);
-                      setNotice(`Added “${track.title}” to “${name}”.`);
+                      inform(`Added “${track.title}” to “${name}”.`);
                     }),
                   ),
                 );
@@ -723,8 +864,6 @@ export default function App() {
             />
           ) : (
             <PlaylistPanel
-              view={view}
-              onView={setView}
               playlists={playlists}
               selectedId={playlistId}
               onSelect={setPlaylistId}
@@ -744,8 +883,6 @@ export default function App() {
               onRemoveItem={(itemId) => mutate(removeItem(itemId))}
               onMoveItem={(itemId, position) => mutate(reorderItem(itemId, position))}
               onAddUrls={() => setImportOpen(true)}
-              onRefresh={handleRefresh}
-              refreshing={refreshing}
               curation={curation}
               curating={curating}
               onCurateExport={() => {
@@ -754,7 +891,7 @@ export default function App() {
                   curationExport()
                     .then((result) => {
                       setCuration(result);
-                      setNotice(`Wrote ${result.tracks} tracks to ${result.dir}`);
+                      inform(`Wrote ${result.tracks} tracks to ${result.dir}`);
                     })
                     .finally(() => setCurating(false)),
                 );
@@ -763,7 +900,11 @@ export default function App() {
                 setCurating(true);
                 mutate(
                   curationApply(null)
-                    .then((report) => setNotice(describeCuration(report)))
+                    .then((report) =>
+                      // A plan some of whose entries were refused is not
+                      // good news, and must stay up long enough to be read.
+                      (report.errors.length > 0 ? reportError : inform)(describeCuration(report)),
+                    )
                     .finally(() => setCurating(false)),
                 );
               }}
@@ -846,8 +987,8 @@ export default function App() {
 
       {notice !== null && (
         <div className="notice" role="status">
-          <span>{notice}</span>
-          <button type="button" className="notice-close" onClick={() => setNotice(null)}>
+          <span>{notice.message}</span>
+          <button type="button" className="notice-close" onClick={() => setNoticeState(null)}>
             Dismiss
           </button>
         </div>
@@ -869,8 +1010,8 @@ function EmptyLibrary({
 }) {
   return (
     <section className="empty">
-      <span className="empty-key">No tracks yet</span>
-      <h1 className="empty-title">Nothing to play yet.</h1>
+      <span className="empty-key">Library</span>
+      <h1 className="empty-title">Your library is empty</h1>
       <p className="empty-body">
         Three ways to fill it. Point it at music already on this machine and the files stay where
         they are, paste YouTube links to pull audio down at its original quality, or run the
@@ -897,6 +1038,16 @@ function EmptyLibrary({
       </span>
     </section>
   );
+}
+
+/** How long a notice that needs no action stays up. */
+const INFO_NOTICE_MS = 6000;
+
+interface Notice {
+  /** Distinguishes two notices with the same text, so a timer only ever clears its own. */
+  id: number;
+  message: string;
+  kind: "error" | "info";
 }
 
 function describe(err: unknown): string {

@@ -22,6 +22,13 @@ PY_VERSION="3.11"
 # support, which landed in ROCm 6.4. rocm7.0 is the mature middle ground.
 # Fallback ladder if generation fails or the GPU is not detected:
 #   rocm7.0  ->  rocm7.2  ->  rocm6.4
+# Remember whether the wheel was asked for, not just which: see the marker below.
+ROCM_WHEEL_CHOSEN="${ROCM_WHEEL:+yes}"
+# A plain re-run keeps the wheel the last run installed, so a venv that was
+# moved up the ladder to a working build is not quietly moved back down.
+if [[ -z "${ROCM_WHEEL_CHOSEN}" && -s "${VENV_DIR}/.rocm-wheel" ]]; then
+    ROCM_WHEEL="$(cat "${VENV_DIR}/.rocm-wheel")"
+fi
 ROCM_WHEEL="${ROCM_WHEEL:-rocm7.0}"
 
 say()  { printf '\n\033[1;32m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
@@ -90,10 +97,39 @@ export VIRTUAL_ENV="${VENV_DIR}"
 # ------------------------------------------------------------------------------
 say "Installing PyTorch (${ROCM_WHEEL})"
 # ------------------------------------------------------------------------------
+# An unpinned `torch` is already satisfied by whatever torch the venv holds, so
+# re-running with a different ROCM_WHEEL -- the fallback ladder above, and the
+# advice printed when the GPU check fails -- would quietly keep the build that
+# just failed. The wheel tag actually installed is recorded next to the venv,
+# and a different one forces the three packages to be replaced.
+#
+# The installed build is read from torch itself (`2.x+rocm6.4` -> `rocm6.4`)
+# rather than trusted from the marker alone or guessed, so a venv from before
+# the marker existed is labelled with what it really holds. A torch that cannot
+# be imported or reports no ROCm tag counts as unknown, and is replaced.
+torch_wheel() {
+    "${VENV_DIR}/bin/python" -c \
+        'import torch; v = torch.__version__; print(v.split("+", 1)[1] if "+" in v else "")' \
+        2>/dev/null || true
+}
+WHEEL_MARKER="${VENV_DIR}/.rocm-wheel"
+INSTALLED_WHEEL="$(torch_wheel)"
+REINSTALL=()
+if [[ -n "${FORCE_TORCH:-}" ]] \
+    || [[ -n "${INSTALLED_WHEEL}" && "${INSTALLED_WHEEL}" != "${ROCM_WHEEL}" ]] \
+    || { [[ -z "${INSTALLED_WHEEL}" ]] && "${VENV_DIR}/bin/python" -c 'import torch' 2>/dev/null; }; then
+    echo "  Replacing torch (${INSTALLED_WHEEL:-unknown build}) with ${ROCM_WHEEL}"
+    REINSTALL=(--reinstall-package torch
+               --reinstall-package torchvision
+               --reinstall-package torchaudio)
+fi
 echo "  This is a large download (~3-5 GB). Grab a coffee."
 uv pip install --python "${VENV_DIR}/bin/python" \
+    "${REINSTALL[@]}" \
     torch torchvision torchaudio \
     --index-url "https://download.pytorch.org/whl/${ROCM_WHEEL}"
+# Recorded from what landed, not from what was asked for.
+torch_wheel > "${WHEEL_MARKER}"
 
 # ------------------------------------------------------------------------------
 say "Installing ACE-Step dependencies"

@@ -11,8 +11,11 @@
 //! the filesystem, and it plays exactly like a generated one.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -45,6 +48,14 @@ const MAX_DEPTH: usize = 8;
 /// with a clear answer rather than probing tens of thousands of files. The
 /// report says when this was hit, so a truncated scan never looks complete.
 const MAX_FILES: usize = 20_000;
+
+/// How long one `ffprobe` run may take before the file is given up on.
+///
+/// A probe reads a file's headers, which takes milliseconds locally and a
+/// second or two off a slow share. A probe still going after this long is a
+/// share that has stopped answering, and without a bound one such file holds
+/// the whole scan — and the panel's "Searching…" — forever.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +90,12 @@ pub fn scan_local(
     lib: State<'_, Library>,
     paths: Vec<String>,
 ) -> Result<ScanReport, String> {
+    // Checked once, up front. Without it a missing `ffprobe` fails every file
+    // individually, and a folder of perfectly good MP3s comes back as "500
+    // could not be read" — pointing the user at their files rather than at the
+    // one tool they need to install.
+    ffprobe_available()?;
+
     let (files, truncated) = collect(&paths);
     let total = files.len();
     let conn = lib.connect()?;
@@ -122,7 +139,8 @@ pub fn scan_local(
 
     for (batch_no, batch) in files.chunks(BATCH).enumerate() {
         let mut writes = Vec::new();
-        for (offset, file) in batch.iter().enumerate() {
+        for (offset, found) in batch.iter().enumerate() {
+            let file = &found.path;
             let _ = app.emit(
                 EV_PROGRESS,
                 ScanProgress {
@@ -139,21 +157,20 @@ pub fn scan_local(
                 fail(&mut report, format!("{}: file name is not UTF-8", file_label(file)));
                 continue;
             };
-            match find_by_path(&conn, path)? {
+            match held(&conn, path, found.walked.to_str())? {
                 Some((id, title)) if needs_retitle(file, &title) => match probe(file) {
                     // Leave the row exactly as it is. A file that would not
                     // probe this time is a network share gone quiet, not a
                     // reason to throw away the only title the row has.
-                    None => report.skipped += 1,
-                    Some(found) => writes.push(Write::Update(id, found)),
+                    Err(_) => report.skipped += 1,
+                    Ok(found) => writes.push(Write::Update(id, found)),
                 },
                 Some(_) => report.skipped += 1,
-                // No duration means ffprobe found no audio stream, which is the
-                // difference between a file named `.mp3` and a file that is
-                // one. A ready row pointing at the former stalls a deck.
+                // A ready row pointing at a file named `.mp3` that holds no
+                // audio stalls a deck, so anything `probe` refuses stays out.
                 None => match probe(file) {
-                    None => fail(&mut report, format!("no audio in {}", file_label(file))),
-                    Some(found) => writes.push(Write::Insert(found)),
+                    Err(why) => fail(&mut report, why.describe(file)),
+                    Ok(found) => writes.push(Write::Insert(found)),
                 },
             }
         }
@@ -188,6 +205,29 @@ pub fn scan_local(
     Ok(report)
 }
 
+/// The row already holding this file, if any: by the canonical path the scanner
+/// stores, else by the path as it was walked.
+///
+/// The second lookup is for rows the scanner did not write. The importer
+/// records the path `yt-dlp` printed, which is spelled through whatever the
+/// user typed as the destination — `~/Music`, even when that is a link to
+/// `/mnt/nas/Music`. Walking the same `~/Music` reaches the file under that
+/// same spelling, and without this every download in it would be adopted a
+/// second time as a `local` row.
+fn held(
+    conn: &rusqlite::Connection,
+    canonical: &str,
+    walked: Option<&str>,
+) -> Result<Option<(i64, String)>, String> {
+    if let Some(row) = find_by_path(conn, canonical)? {
+        return Ok(Some(row));
+    }
+    match walked {
+        Some(walked) if walked != canonical => find_by_path(conn, walked),
+        _ => Ok(None),
+    }
+}
+
 /// Whether a row already in the library is worth probing a second time.
 ///
 /// Re-scanning a folder is meant to be cheap: a path already held is a database
@@ -210,9 +250,19 @@ fn needs_retitle(file: &Path, stored: &str) -> bool {
 // Walking
 // ---------------------------------------------------------------------------
 
+/// One audio file the walk turned up.
+#[derive(Debug)]
+struct Found {
+    /// Canonical: what the row stores, and what deduplicates the walk.
+    path: PathBuf,
+    /// The same file as it was reached from the folder the user picked, which
+    /// differs from `path` wherever a symlink sits along the way. See [`held`].
+    walked: PathBuf,
+}
+
 /// Every audio file under `roots`, deduplicated, plus whether the walk was cut
 /// short by [`MAX_FILES`].
-fn collect(roots: &[String]) -> (Vec<PathBuf>, bool) {
+fn collect(roots: &[String]) -> (Vec<Found>, bool) {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     let mut truncated = false;
@@ -224,14 +274,14 @@ fn collect(roots: &[String]) -> (Vec<PathBuf>, bool) {
 
     // Alphabetical, so a scan of an album folder adds its tracks in the order
     // they appear on disk rather than whatever order the filesystem hands back.
-    found.sort();
+    found.sort_by(|a, b| a.path.cmp(&b.path));
     (found, truncated)
 }
 
 fn walk(
     path: &Path,
     depth: usize,
-    found: &mut Vec<PathBuf>,
+    found: &mut Vec<Found>,
     seen: &mut HashSet<PathBuf>,
     truncated: &mut bool,
 ) {
@@ -267,7 +317,10 @@ fn walk(
         // arguments is adopted once.
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if seen.insert(key.clone()) {
-            found.push(key);
+            found.push(Found {
+                path: key,
+                walked: path.to_path_buf(),
+            });
         }
         return;
     }
@@ -305,11 +358,110 @@ fn file_label(path: &Path) -> String {
 // Probing
 // ---------------------------------------------------------------------------
 
-/// Duration and tags in one pass, or `None` if this is not really audio.
+/// Why a file did not become a track.
+#[derive(Debug, PartialEq)]
+enum ProbeError {
+    /// ffprobe ran and found no audio stream, or none with a duration.
+    NoAudio,
+    /// ffprobe was still going after [`PROBE_TIMEOUT`].
+    TimedOut,
+    /// ffprobe could not be started at all.
+    NoProbe(String),
+}
+
+impl ProbeError {
+    fn describe(&self, file: &Path) -> String {
+        let name = file_label(file);
+        match self {
+            Self::NoAudio => format!("no audio in {name}"),
+            Self::TimedOut => format!("timed out reading {name}"),
+            Self::NoProbe(err) => format!("could not run ffprobe on {name}: {err}"),
+        }
+    }
+}
+
+/// Fails, with a message naming the fix, when `ffprobe` cannot be run.
+fn ffprobe_available() -> Result<(), String> {
+    let mut cmd = crate::proc::external("ffprobe");
+    cmd.arg("-version");
+    match run_bounded(cmd, PROBE_TIMEOUT) {
+        Err(ProbeError::NoProbe(_)) => Err(
+            "ffprobe is not installed (it comes with ffmpeg); install ffmpeg \
+             (`sudo pacman -S ffmpeg`) to add local files"
+                .to_string(),
+        ),
+        // Anything else — even a `-version` that somehow hangs — is left for
+        // the per-file probes to report; the tool is at least there.
+        _ => Ok(()),
+    }
+}
+
+/// Run `cmd` to completion and return its stdout, or give up after `limit`.
+///
+/// `Command::output` has no deadline, and a read stuck on a dead mount never
+/// returns. Stdout is drained on its own thread so the child cannot block on a
+/// full pipe while it is being waited for, and so the wait can be bounded.
+///
+/// On a timeout the child is killed and *not* waited for here. A process stuck
+/// in uninterruptible sleep on a dead share does not die even from SIGKILL, and
+/// joining it would hang the scan exactly as before; a detached thread reaps it
+/// whenever it does go, so it never lingers as a zombie.
+fn run_bounded(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, ProbeError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| ProbeError::NoProbe(e.to_string()))?;
+
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + limit;
+    let give_up = |mut child: std::process::Child| {
+        let _ = child.kill();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Err(ProbeError::TimedOut)
+    };
+
+    let Ok(out) = rx.recv_timeout(limit) else {
+        return give_up(child);
+    };
+    // Stdout is closed, so the child is on its way out; still bounded, because
+    // a closed pipe is not proof of an exit.
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(out),
+            Ok(Some(_)) => return Err(ProbeError::NoAudio),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Ok(None) => return give_up(child),
+            Err(e) => return Err(ProbeError::NoProbe(e.to_string())),
+        }
+    }
+}
+
+/// Duration and tags in one pass, or why this is not a track.
 ///
 /// The duration is what the crossfade schedules itself against, so it is
 /// measured rather than guessed; a file with no readable duration is refused
 /// outright instead of becoming a row that stalls a deck at the handover.
+///
+/// So is a file with no audio stream, whatever its duration says. That
+/// duration is the *container's*, and `-select_streams a:0` filters only the
+/// stream list: a silent screen recording saved as `.mp4` or `.webm` reports
+/// two minutes in `format.duration` and an empty `streams`. Adopted, it plays
+/// two minutes of nothing with the visualiser flat, which reads as a broken
+/// player rather than a pointless file. `codec_type` is asked for so the
+/// stream entry is there to see even when it carries no tags.
 ///
 /// Tags are asked for on the *stream* as well as the container, because where
 /// they live depends on the format. MP3 keeps ID3 in the container, so ffprobe
@@ -317,29 +469,29 @@ fn file_label(path: &Path) -> String {
 /// the audio stream, and for those `format.tags` is empty. Reading only the
 /// container is why every `.opus` fell through to its filename — which, for
 /// anything yt-dlp wrote, means an eleven-character video ID on screen.
-fn probe(file: &Path) -> Option<LocalTrack> {
+fn probe(file: &Path) -> Result<LocalTrack, ProbeError> {
     const WANTED: &str = "title,artist,album_artist,genre";
 
-    let out = crate::proc::external("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            &format!("format=duration:format_tags={WANTED}:stream_tags={WANTED}"),
-            "-of",
-            "json",
-        ])
-        .arg(file)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let mut cmd = crate::proc::external("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        &format!("format=duration:format_tags={WANTED}:stream=codec_type:stream_tags={WANTED}"),
+        "-of",
+        "json",
+    ])
+    .arg(file);
+    let out = run_bounded(cmd, PROBE_TIMEOUT)?;
+    parse_probe(&out, file).ok_or(ProbeError::NoAudio)
+}
 
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+/// The track in ffprobe's JSON, or `None` if it describes no audio. Split out
+/// of [`probe`] so the decision can be tested without fixtures.
+fn parse_probe(json: &[u8], file: &Path) -> Option<LocalTrack> {
+    let parsed: serde_json::Value = serde_json::from_slice(json).ok()?;
     let format = parsed.get("format")?;
     let duration: Option<f64> = format
         .get("duration")
@@ -348,16 +500,20 @@ fn probe(file: &Path) -> Option<LocalTrack> {
         .filter(|d: &f64| d.is_finite() && *d > 0.0);
     duration?;
 
+    let stream = parsed
+        .get("streams")
+        .and_then(|streams| streams.get(0))
+        .filter(|stream| {
+            stream
+                .get("codec_type")
+                .and_then(|t| t.as_str())
+                .map_or(true, |t| t == "audio")
+        })?;
+
     // Container first, then the stream: a file carrying both is being explicit
     // about the container copy, and only one of the two is ever populated in
     // practice anyway.
-    let sources = [
-        format.get("tags"),
-        parsed
-            .get("streams")
-            .and_then(|streams| streams.get(0))
-            .and_then(|stream| stream.get("tags")),
-    ];
+    let sources = [format.get("tags"), stream.get("tags")];
     let tag = |name: &str| -> Option<String> {
         sources.iter().flatten().find_map(|tags| lookup(tags, name))
     };
@@ -551,7 +707,7 @@ mod tests {
         touch(&t.0.join(".cache/d.mp3"));
 
         let (files, truncated) = collect(&[t.0.to_string_lossy().into_owned()]);
-        let names: Vec<String> = files.iter().map(|f| file_label(f)).collect();
+        let names: Vec<String> = files.iter().map(|f| file_label(&f.path)).collect();
 
         assert!(names.contains(&"a.mp3".to_string()));
         assert!(names.contains(&"b.FLAC".to_string()), "extension match is case-insensitive");
@@ -592,7 +748,65 @@ mod tests {
         let t = tree("fake");
         let file = t.0.join("lying.mp3");
         touch(&file);
-        assert!(probe(&file).is_none());
+        assert_eq!(probe(&file).err(), Some(ProbeError::NoAudio));
+    }
+
+    /// What ffprobe really prints for a video-only `.mp4`: a container
+    /// duration, and no audio stream at all.
+    #[test]
+    fn a_container_duration_without_an_audio_stream_is_refused() {
+        let file = Path::new("/m/screen recording.mp4");
+        let silent = br#"{"programs":[],"streams":[],"format":{"duration":"2.000000"}}"#;
+        assert!(parse_probe(silent, file).is_none());
+
+        let audio = br#"{"streams":[{"codec_type":"audio","tags":{"TITLE":"Real"}}],
+                         "format":{"duration":"2.000000"}}"#;
+        let found = parse_probe(audio, file).expect("audio is audio");
+        assert_eq!(found.title, "Real");
+        assert_eq!(found.duration, Some(2.0));
+    }
+
+    #[test]
+    fn a_missing_tool_is_told_apart_from_a_file_with_no_audio() {
+        let cmd = Command::new("/nonexistent/ffprobe-nowhere");
+        assert!(matches!(
+            run_bounded(cmd, PROBE_TIMEOUT),
+            Err(ProbeError::NoProbe(_))
+        ));
+    }
+
+    /// A probe stuck on a dead share has to come back, or the whole scan
+    /// does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_never_finishes_is_given_up_on() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let started = Instant::now();
+        assert_eq!(
+            run_bounded(cmd, Duration::from_millis(200)).err(),
+            Some(ProbeError::TimedOut)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A row the importer wrote through a symlinked folder is found by the
+    /// path the walk reached it by, not only the canonical one.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_reached_through_a_link_remembers_how_it_was_reached() {
+        let t = tree("link");
+        touch(&t.0.join("real/a.opus"));
+        let link = t.0.join("Music");
+        std::os::unix::fs::symlink(t.0.join("real"), &link).expect("symlink");
+
+        let (files, _) = collect(&[link.to_string_lossy().into_owned()]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].walked, link.join("a.opus"));
+        assert_eq!(
+            files[0].path,
+            std::fs::canonicalize(t.0.join("real/a.opus")).expect("canonical")
+        );
     }
 
     #[test]

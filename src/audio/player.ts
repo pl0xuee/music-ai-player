@@ -40,6 +40,21 @@ export interface PlayerEventMap {
   crossfade: PlayerCrossfade;
   /** The idle deck has been armed with the next track, or cleared with null. */
   queued: { track: Track | null };
+  /**
+   * A track the selector handed out for "next" was dropped before a note of it
+   * was heard — replaced by a newer pick, or cleared by a stop.
+   *
+   * Selectors with memory need this. The shuffle bag marks a track as played
+   * the moment it is drawn, so without being told it would keep a discarded
+   * draw out of circulation for the rest of the cycle.
+   */
+  discarded: { track: Track };
+  /**
+   * The engine could not decode this track's file. Resolving a URL is not
+   * proof that a file plays, and a selector that keeps offering a row that
+   * cannot does nothing but cost a crossfade each time it comes round.
+   */
+  unplayable: { track: Track };
   error: { message: string };
 }
 
@@ -167,6 +182,8 @@ export class Player {
     statechange: new Set(),
     crossfade: new Set(),
     queued: new Set(),
+    discarded: new Set(),
+    unplayable: new Set(),
     error: new Set(),
   };
 
@@ -202,6 +219,25 @@ export class Player {
   private fadeSeq = 0;
   /** Guards against a stale preload — or a stale play — landing after a skip. */
   private preloadToken = 0;
+  /**
+   * The token of a `start` or `promote` that is still settling, until its
+   * `play()` does. `pending` only covers the URL resolve; after it the new
+   * track is already current, so a `requeue` (or a queued file failing) that
+   * preloaded then would bump the token and the start would bow out as
+   * "superseded" — the track plays, but nobody is told it changed.
+   */
+  private owner: number | null = null;
+  /**
+   * The track a `start` is resolving, and the token it holds while it does.
+   *
+   * Until that await finishes the active deck still carries the old track, so
+   * a second skip landing in the window would ask the selector what follows
+   * the old one — and get the very track already loading. Two presses of Next
+   * would then move one track, not two. The token is what makes a stale entry
+   * harmless: once anything else has taken the player over, it no longer
+   * matches and is ignored.
+   */
+  private pending: { track: Track; token: number } | null = null;
   /**
    * The last `playing` value handed to listeners.
    *
@@ -365,7 +401,11 @@ export class Player {
       }
     });
     on("pause", () => {
-      if (this.active !== id) return;
+      // The end of a file fires `pause` just before `ended`. Reporting it would
+      // flip the transport to "Play" and blank the visualiser for the length of
+      // the advance that `ended` is about to start — on every change of track
+      // with the crossfade off.
+      if (this.active !== id || el.ended) return;
       this.reportPlaying(this.isPlaying);
     });
 
@@ -380,6 +420,12 @@ export class Player {
       // Detaching a src fires a spurious error; ignore decks we have retired.
       if (el.getAttribute("src") === null || deck.track === null) return;
       this.emit("error", { message: `Deck ${id} could not play "${deck.track.title}".` });
+      // A queued file that will not decode must not stay queued. Left armed,
+      // every tick of the fade window would try to start it again, the
+      // transport would go on naming it as next, and the end of the track would
+      // try it once more before falling back — a silent gap instead of a fade.
+      // Mid-fade `beginFade` owns the incoming deck and deals with it there.
+      if (this.active !== id && this.fadeFrom === null) this.abandonQueued(deck);
     });
 
     return deck;
@@ -483,7 +529,32 @@ export class Player {
   }
 
   /** `play`, with the detail `advance` needs to decide whether to try again. */
-  private async start(track: Track): Promise<StartResult> {
+  private start(track: Track): Promise<StartResult> {
+    return this.owned(this.startUnowned(track));
+  }
+
+  /**
+   * Hold the player for a start or promote until it settles.
+   *
+   * Both bump the token before their first `await`, so it is already theirs by
+   * the time the call returns its promise.
+   */
+  private async owned(run: Promise<StartResult>): Promise<StartResult> {
+    const token = this.preloadToken;
+    this.owner = token;
+    try {
+      return await run;
+    } finally {
+      if (this.owner === token) this.owner = null;
+    }
+  }
+
+  /** Whether a start or promote that has not been overtaken is still settling. */
+  private settling(): boolean {
+    return this.pendingStart() !== null || (this.owner !== null && this.owner === this.preloadToken);
+  }
+
+  private async startUnowned(track: Track): Promise<StartResult> {
     this.cancelFade();
     // The token the preload already used, now shared with play: a second click
     // landing while this one waits on IPC must win, and the one it overtook
@@ -499,8 +570,12 @@ export class Player {
     // Everything above is synchronous, so a click always unwinds the fade it
     // interrupted before anything else can observe the player.
     this.unlock();
+    this.pending = { track, token };
     const url = await this.resolveUrl(track);
     if (token !== this.preloadToken) return "superseded";
+    // From here on every exit either starts the track or gives up on it, so
+    // nothing is loading any more as far as the next skip is concerned.
+    this.pending = null;
     // The ticker kept running through that await, and if the outgoing track
     // crossed its fade point meanwhile a fresh handover has started — one that
     // would fade the track being loaded here down to silence and then stop.
@@ -603,6 +678,8 @@ export class Player {
   stop(): void {
     this.cancelFade();
     this.preloadToken += 1;
+    this.pending = null;
+    const queued = this.decks[this.idle].track;
     for (const id of ["A", "B"] as const) {
       const deck = this.decks[id];
       deck.track = null;
@@ -615,7 +692,27 @@ export class Player {
     this.stopTicking();
     this.emit("trackchange", { track: null, deck: this.active });
     this.emit("queued", { track: null });
+    if (queued !== null) this.discard(queued);
+    // The ticker has stopped, so nothing else will tell the scrub. Without this
+    // it goes on showing the last position and length beside "nothing playing".
+    this.emitProgress();
     this.reportPlaying(false);
+  }
+
+  /**
+   * Ask the selector again for what plays next, replacing what is queued.
+   *
+   * For a change to what the selector *would* answer — a genre filter, an edit
+   * to the playlist being walked. The idle deck was armed under the old rules,
+   * and would otherwise play next and be announced as next regardless.
+   *
+   * Left alone mid-fade, when the queued track is already sounding, and while
+   * a start is still resolving, which preloads for itself once it lands.
+   */
+  requeue(): void {
+    if (this.fadeFrom !== null || this.currentTrack === null) return;
+    if (this.settling()) return;
+    void this.preloadNext();
   }
 
   seek(seconds: number): void {
@@ -755,6 +852,12 @@ export class Player {
 
   private emitProgress(): void {
     const deck = this.decks[this.active];
+    // An element keeps its `currentTime` after its src is taken away, so a
+    // cleared deck would otherwise report the old track's last position.
+    if (deck.track === null) {
+      this.emit("progress", { track: null, position: 0, duration: 0 });
+      return;
+    }
     const duration = Number.isFinite(deck.el.duration)
       ? deck.el.duration
       : (deck.track?.duration ?? 0);
@@ -763,39 +866,101 @@ export class Player {
 
   // -- crossfade ------------------------------------------------------------
 
-  /** Arm the idle deck with the next track so the fade never has to buffer. */
-  private async preloadNext(): Promise<void> {
+  /**
+   * Arm the idle deck with the next track so the fade never has to buffer.
+   *
+   * A track with no file is stepped over here, the same way `advance` steps
+   * over one, rather than leaving the deck empty. Giving up after the first
+   * miss cost the crossfade every time shuffle drew a row from an unplugged
+   * drive: the current track played out, cut hard, and the next one started
+   * only after its own IPC and buffering.
+   *
+   * `after` asks for what follows that track rather than the current one — the
+   * queued track that just turned out not to play.
+   */
+  private async preloadNext(after: Track | null = null): Promise<void> {
     this.preloadToken += 1;
     const token = this.preloadToken;
     const idle = this.decks[this.idle];
-    const next = this.selectNext(this.currentTrack);
+    // Whatever is on the idle deck was chosen for the previous selection, and
+    // the tick must not start fading it in while its replacement resolves. The
+    // track stays on the deck, so the transport keeps naming it meanwhile.
+    idle.armed = false;
 
-    if (next === null) {
-      idle.track = null;
-      idle.armed = false;
-      this.emit("queued", { track: null });
-      return;
-    }
+    const tried = new Set<number>();
+    if (after !== null) tried.add(after.id);
+    let next = this.selectNext(after ?? this.currentTrack);
 
-    const url = await this.resolveUrl(next);
-    // A skip or a fresh selection may have raced ahead while we awaited IPC.
-    if (token !== this.preloadToken) return;
-    if (url === null) {
-      // Nothing is armed, so show nothing as queued rather than leaving the
-      // previous pick standing. The end of the current track then falls
-      // through to `advance`, which asks the selector for something else.
-      idle.track = null;
-      idle.armed = false;
-      this.emit("queued", { track: null });
+    while (next !== null && !tried.has(next.id) && tried.size < ADVANCE_ATTEMPTS) {
+      tried.add(next.id);
+      const url = await this.resolveUrl(next);
+      // A skip or a fresh selection may have raced ahead while we awaited IPC.
+      // The draw made for it will never be heard, so hand it back.
+      if (token !== this.preloadToken) {
+        this.discard(next);
+        return;
+      }
+      if (url !== null) {
+        const replaced = idle.track;
+        idle.track = next;
+        idle.el.src = url;
+        idle.el.load();
+        idle.armed = true;
+        if (replaced !== null && replaced.id !== next.id) this.discard(replaced);
+        this.emit("queued", { track: next });
+        return;
+      }
       this.emit("error", { message: `No audio file for "${next.title}".` });
-      return;
+      next = this.selectNext(next);
     }
 
-    idle.track = next;
-    idle.el.src = url;
-    idle.el.load();
-    idle.armed = true;
-    this.emit("queued", { track: next });
+    // Offered but never tried, because the attempts ran out first.
+    if (next !== null && !tried.has(next.id)) this.discard(next);
+    // Nothing is armed, so show nothing as queued rather than leaving the
+    // previous pick standing. The end of the current track then falls through
+    // to `advance`, which asks the selector for something else.
+    const replaced = idle.track;
+    idle.track = null;
+    this.emit("queued", { track: null });
+    if (replaced !== null) this.discard(replaced);
+  }
+
+  /**
+   * Take a queued track that will not play off the idle deck, and queue
+   * something else in its place.
+   */
+  private abandonQueued(deck: Deck): void {
+    const track = deck.track;
+    if (track === null) return;
+    deck.track = null;
+    deck.armed = false;
+    deck.el.pause();
+    // Clearing the src fires an error of its own; the listener ignores a deck
+    // with no src, which is what stops this from recursing.
+    deck.el.removeAttribute("src");
+    this.setLevel(deck, 0);
+    this.emit("queued", { track: null });
+    this.emit("unplayable", { track });
+    // A start still resolving will preload for itself once it lands.
+    if (this.currentTrack !== null && !this.settling()) void this.preloadNext(track);
+  }
+
+  /**
+   * Tell the selector a track it chose will not be heard after all.
+   *
+   * Never about the track that is playing or loading: a pick the user then
+   * clicked on themselves has been heard, or is about to be.
+   */
+  private discard(track: Track): void {
+    if (track.id === this.currentTrack?.id) return;
+    if (track.id === this.pendingStart()?.id) return;
+    this.emit("discarded", { track });
+  }
+
+  /** The track a `start` is still resolving, if that start still owns the player. */
+  private pendingStart(): Track | null {
+    const pending = this.pending;
+    return pending !== null && pending.token === this.preloadToken ? pending.track : null;
   }
 
   private async beginFade(): Promise<void> {
@@ -813,7 +978,16 @@ export class Player {
       // A cancel is what aborted this play(); it has already tidied up.
       if (seq !== this.fadeSeq) return;
       this.fadeFrom = null;
-      if (!isAborted(err)) this.emit("error", { message: describe(err) });
+      // The tick has been running the fade against the claim made above, so
+      // the faders and the interface both have to be put back.
+      this.setLevel(outgoing, 1);
+      this.setLevel(incoming, 0);
+      this.emit("crossfade", { from: null, to: null, progress: 1 });
+      if (isAborted(err)) return;
+      this.emit("error", { message: describe(err) });
+      // Still armed, the deck would be offered to the very next tick, fail the
+      // same way, and do so ten times a second for the rest of the window.
+      if (this.decks[this.idle] === incoming) this.abandonQueued(incoming);
       return;
     }
 
@@ -878,6 +1052,10 @@ export class Player {
     incoming.el.currentTime = 0;
     this.setLevel(incoming, 0);
     this.setLevel(this.decks[this.active], 1);
+    // The interface only lets go of a handover when it sees one finish. Without
+    // this, a skip or a click mid-fade leaves the accent blended between the
+    // decks and "Handing to" on the transport for the whole of the next track.
+    this.emit("crossfade", { from: null, to: null, progress: 1 });
   }
 
   /**
@@ -890,13 +1068,31 @@ export class Player {
    */
   private async advance(): Promise<void> {
     const tried = new Set<number>();
-    // The track already armed on the idle deck is the one the transport has
-    // been announcing as next, and in shuffle it has already been drawn from
-    // the bag. Asking the selector afresh would play something else and leave
-    // that draw unheard for the rest of the cycle — on every skip, and on
-    // every change at all with the crossfade turned off.
     const idle = this.decks[this.idle];
-    let candidate = idle.armed && idle.track !== null ? idle.track : this.selectNext(this.currentTrack);
+    const pending = this.pendingStart();
+    let candidate: Track | null;
+
+    if (pending !== null) {
+      // A start is still resolving, so the track that counts as current is the
+      // one it is loading — not the one still on the active deck. Asking what
+      // follows the old track would hand back the one already on its way, and
+      // a double press of Next would only move once. Whatever is armed on the
+      // idle deck was queued after the old track too, so it is stale as well;
+      // the next preload replaces it.
+      candidate = this.selectNext(pending);
+    } else if (idle.armed && idle.track !== null) {
+      // The track already armed on the idle deck is the one the transport has
+      // been announcing as next, and in shuffle it has already been drawn from
+      // the bag. Asking the selector afresh would play something else and leave
+      // that draw unheard for the rest of the cycle — on every skip, and on
+      // every change at all with the crossfade turned off.
+      const queued = idle.track;
+      tried.add(queued.id);
+      if ((await this.promote()) !== "failed") return;
+      candidate = this.selectNext(queued);
+    } else {
+      candidate = this.selectNext(this.currentTrack);
+    }
 
     while (candidate !== null && tried.size < ADVANCE_ATTEMPTS) {
       if (tried.has(candidate.id)) break;
@@ -906,6 +1102,54 @@ export class Player {
       candidate = this.selectNext(candidate);
     }
     this.stop();
+  }
+
+  /**
+   * Hand over to the armed idle deck at once, without a fade.
+   *
+   * The idle deck already has the file resolved and buffered. Loading the same
+   * track again onto the outgoing deck — what `start` would do — repeats the
+   * IPC and the buffering, which is an audible gap between tracks for no
+   * reason. The swap is synchronous, so a second skip arriving while `play()`
+   * settles already sees the new track as current and moves past it.
+   */
+  private promote(): Promise<StartResult> {
+    return this.owned(this.promoteUnowned());
+  }
+
+  private async promoteUnowned(): Promise<StartResult> {
+    this.cancelFade();
+    this.preloadToken += 1;
+    const token = this.preloadToken;
+    const outgoing = this.decks[this.active];
+    const incoming = this.decks[this.idle];
+
+    outgoing.track = null;
+    outgoing.armed = false;
+    outgoing.el.pause();
+    outgoing.el.removeAttribute("src");
+    this.setLevel(outgoing, 0);
+
+    this.active = incoming.id;
+    this.setLevel(incoming, 1);
+    this.unlock();
+
+    try {
+      await incoming.el.play();
+    } catch (err) {
+      if (token !== this.preloadToken || isAborted(err)) return "superseded";
+      this.emit("error", { message: describe(err) });
+      this.reportPlaying(this.isPlaying);
+      return "failed";
+    }
+    if (token !== this.preloadToken) return "superseded";
+
+    this.emit("trackchange", { track: incoming.track, deck: incoming.id });
+    this.reportPlaying(true);
+    this.driveAnalysis();
+    this.startTicking();
+    void this.preloadNext();
+    return "started";
   }
 
   /** Move a deck's own fader, and push the result to its element. */

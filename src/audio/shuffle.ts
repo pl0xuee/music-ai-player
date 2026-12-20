@@ -88,6 +88,25 @@ export class ShuffleBag {
   }
 
   /**
+   * Undo a draw that was never heard.
+   *
+   * `next` marks a track as played the moment it is drawn, because the player
+   * preloads it straight away. When that preload is then thrown out — a click
+   * on another row, a genre change — the track would otherwise sit in `drawn`
+   * unheard until the cycle ran dry, and auditioning ten rows would quietly
+   * take ten random tracks out of it.
+   */
+  unmark(id: number): void {
+    const at = this.history.lastIndexOf(id);
+    if (at !== -1) this.history.splice(at, 1);
+    // Not drawn means the cycle has refilled since, and the id is already back.
+    if (!this.drawn.delete(id)) return;
+    // Only if it is still eligible: a draw from a genre the filter has since
+    // left behind rejoins when the filter lets it back in, via `rebuild`.
+    if (this.eligible.includes(id) && !this.bag.includes(id)) this.bag.push(id);
+  }
+
+  /**
    * Draw the next track, biased towards `current`'s tempo.
    * Returns null only when nothing is eligible at all.
    */

@@ -9,13 +9,12 @@ import type { DeckId } from "./audio/player";
  * colour, it is a *reading*: it says which deck is carrying the music, and
  * during a crossfade it sits between the two exactly as the audio does.
  *
- * Kept in sync with `--deck-a` / `--deck-b` in styles.css by hand, because
- * canvas cannot read custom properties and the visualiser needs the same
- * numbers the CSS is using.
+ * Set on `.shell` as `--live-rgb` by App.tsx; app.css only reads it. Kept
+ * here rather than in CSS because the canvas needs the same numbers.
  */
 const DECK_RGB: Record<DeckId, [number, number, number]> = {
-  A: [255, 107, 61],
-  B: [61, 165, 255],
+  A: [240, 122, 78],
+  B: [88, 160, 236],
 };
 
 export interface LiveColour {
